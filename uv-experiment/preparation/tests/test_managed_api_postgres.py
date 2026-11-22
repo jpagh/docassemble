@@ -71,9 +71,10 @@ def api_http(publisher, monkeypatch):  # noqa: F811
         update_last_login=lambda user: None, this_thread=SimpleNamespace(),
         current_info=lambda **kwargs: {})
     functions('docassemble_webapp/docassemble/webapp/api/helpers.py',
-              {'get_api_key', 'get_api_info', 'api_verify'}, namespace)
-    helper = SimpleNamespace(**{name: namespace[name] for name in ('get_api_key', 'get_api_info', 'api_verify')})
+              {'get_api_key', 'get_api_info', 'api_verify', 'api_record_constraints_allow'}, namespace)
+    helper = SimpleNamespace(**{name: namespace[name] for name in ('get_api_key', 'get_api_info', 'api_verify', 'api_record_constraints_allow')})
     modules = {
+        'docassemble.webapp.daredis': SimpleNamespace(r=redis_client),
         'docassemble.webapp.extensions': SimpleNamespace(db=SimpleNamespace(engine=publisher.engine)),
         'docassemble.webapp.database': SimpleNamespace(dbtableprefix='test_'),
         'docassemble.webapp.config': SimpleNamespace(allowed=policy),
@@ -112,6 +113,12 @@ def api_http(publisher, monkeypatch):  # noqa: F811
         spec.loader.exec_module(module)
         return module
 
+    load('docassemble.webapp.packages.managed_requests',
+        'docassemble_webapp/docassemble/webapp/packages/managed_requests.py')
+    monkeypatch.setattr(adapter, 'capture_origin', lambda api=False: {
+        'mode': 'api' if api else 'browser', 'record': 'da:apikey:userid:' + str(current_user.id) + ':key:' +
+        namespace['get_api_key']() + ':info' if api else None, 'ip': request.remote_addr,
+        'referer': re.sub(r'\?.*', '', request.referrer or request.headers.get('Origin') or '')})
     blueprint = load('docassemble.webapp.packages.blueprint',
         'docassemble_webapp/docassemble/webapp/packages/blueprint.py').packages_bp
     api_sessions = load('docassemble.webapp.api.session',
@@ -326,7 +333,7 @@ def test_restart_false_never_creates_candidate_or_intent(api_http, path, method,
     reply = h.client.open(path, method=method, headers={'X-API-Key': h.key},
         **({'json': values} if encoding == 'json' else {'data': values}))
     denied(reply, 'restart-required')
-    assert 'prepare' in reply.json['error'] and 'separate explicit approval' in reply.json['error']
+    assert 'one request' in reply.json['error'] and 'configuration changes require preparation' in reply.json['error']
     assert snapshot(h) == before
 
 
@@ -404,6 +411,29 @@ def test_legacy_task_payloads_rejected_and_task_status_never_consulted(api_http)
     assert snapshot(h) == before
 
 
+def test_http_status_keeps_service_datetimes_and_renders_nested_iso_payload(api_http, monkeypatch):
+    from docassemble.base.managed_requests import ManagedRequests
+    h = api_http
+    preview = ready(h)
+    request_id = preview['request_id']
+    status = ManagedRequests(h.service).status('2', request_id, api=True)
+    for field in ('ready_at', 'expires_at'):
+        assert isinstance(status[field], datetime.datetime)
+        assert status[field].utcoffset() is not None
+        assert datetime.datetime.fromisoformat(preview[field]) == status[field]
+    assert (status['expires_at'] - status['ready_at']).total_seconds() == 300
+    original = ManagedRequests.status
+    def nested(*args, **kwargs):
+        data = original(*args, **kwargs)
+        return dict(data, request_publication_digest={'timestamps': [data['ready_at'], None, (data['expires_at'],)]})
+    monkeypatch.setattr(ManagedRequests, 'status', nested)
+    reply = call(h, '/api/package_update_status?request_id=' + request_id)
+    assert reply.status_code == 200
+    timestamps = reply.json['request_publication_digest']['timestamps']
+    assert timestamps == [status['ready_at'].isoformat(), None, [status['expires_at'].isoformat()]]
+    assert isinstance(ManagedRequests(h.service).status('2', request_id)['ready_at'], datetime.datetime)
+
+
 def test_browser_and_api_have_identical_durable_publication(api_http, monkeypatch):
     h = api_http
     original_engine = h.service.engine
@@ -435,7 +465,7 @@ def test_browser_and_api_have_identical_durable_publication(api_http, monkeypatc
             preview = call(h, path + '?candidate_id=' + candidate).json
             response = call(h, path, approval(preview))
             assert response.status_code == 202, response.json
-            outcomes.append((response.json,
+            outcomes.append(({k: v for k, v in response.json.items() if k != 'status_url'},
                 connection.scalar(select(h.service.tables['revision'].c.snapshot).where(
                     h.service.tables['revision'].c.id == response.json['revision_id'])),
                 connection.scalar(select(h.service.tables['installation_attempt'].c.record)),
@@ -468,7 +498,7 @@ def test_empty_legacy_scope_and_nonempty_scope_for_every_actor(api_http, role, s
         denied(response)
         assert snapshot(h) == before
     else:
-        assert response.status_code == 200 and response.json['state'] == 'cancelled'
+        assert response.status_code == 200 and response.json['state'] == 'failed' and response.json['candidate_state'] == 'cancelled'
     if role == 'admin':
         response = prepare(h, idempotency_key='new-scope')
         if scope == ['read_packages']:
@@ -585,3 +615,192 @@ def test_scoped_api_key_never_mints_or_accepts_browser_session_with_csrf(api_htt
     response = h.client.post('/package_preview', data={'csrf_token': token,
         'requirement': 'Example>=2', 'idempotency_key': 'real-browser'})
     assert response.status_code == 202, response.json
+
+
+@pytest.mark.parametrize('surface', ['/api/package', '/api/package_preview', '/package_preview'])
+def test_routine_single_submission_continues_under_stored_requester(api_http, surface):
+    from docassemble.base.managed_requests import ManagedRequests
+    runtime = sys.modules['docassemble.webapp.packages.managed_requests']
+    h = api_http
+    body = {'pip' if surface == '/api/package' else 'requirement': 'Example>=2', 'idempotency_key': 'one-step'}
+    submitted = call(h, surface, body)
+    assert submitted.status_code == 202, submitted.json
+    request_id = submitted.json['request_id']
+    assert submitted.headers['Location'] == submitted.json['status_url']
+    assert submitted.headers['Retry-After'] == '2'
+    candidate = submitted.json['candidate_id']
+    claim = h.service.claim(candidate)
+    assert h.service.publish_ready(claim, result(claim))
+    # Read-only polling never triggers publication, even when the candidate is ready.
+    assert call(h, '/api/package_update_status?request_id=' + request_id).json['attempt_id'] is None
+    with h.client.application.app_context():
+        service = adapter.preview_service()
+        requests = ManagedRequests(service)
+        claim = requests.claim(request_id)
+        runtime.continue_claim(service, claim, h.client.application.secret_key, runtime.live_api_permission)
+    observed = call(h, '/api/package_update_status?request_id=' + request_id)
+    assert observed.status_code == 200 and observed.json['state'] == 'applying', observed.json
+    assert observed.json['publication'] == 'published' and not observed.json['terminal']
+    assert observed.json['attempt_id'] and observed.json['result_digest'] and observed.json['revision_id']
+    replay = call(h, surface, body)
+    assert {k: v for k, v in replay.json.items() if k != 'status_url'} == {
+        k: v for k, v in observed.json.items() if k != 'status_url'}
+    assert call(h, '/api/package_update_status?attempt_id=' + observed.json['attempt_id']).json == observed.json
+    assert call(h, '/api/package_update_status?request_id=' + request_id + '&candidate_id=' + candidate).status_code == 409
+    with h.service.engine.connect() as connection:
+        snapshot = connection.scalar(select(h.service.tables['revision'].c.snapshot).where(
+            h.service.tables['revision'].c.id == observed.json['revision_id']))
+    assert snapshot['publication']['approver_id'] == '2'
+    assert snapshot['publication']['result_digest'] == observed.json['result_digest']
+
+
+@pytest.mark.parametrize('revocation', ['account', 'role', 'api-key', 'api-scope', 'api-origin', 'api-referer'])
+def test_routine_apply_time_current_authority_loss_parks_without_publication(api_http, revocation):
+    from docassemble.base.managed_requests import ManagedRequests
+    h = api_http
+    submitted = prepare(h, idempotency_key='authority-loss')
+    assert submitted.status_code == 202
+    request_id, candidate = submitted.json['request_id'], submitted.json['candidate_id']
+    claim = h.service.claim(candidate)
+    assert h.service.publish_ready(claim, result(claim))
+    runtime = sys.modules['docassemble.webapp.packages.managed_requests']
+    from docassemble.base.managed_requests import verify_context
+    with h.service.engine.connect() as c:
+        row = c.execute(select(h.service.tables['change_request']).where(
+            h.service.tables['change_request'].c.id == request_id)).mappings().one()
+    origin = verify_context(h.client.application.secret_key, row['authority_binding'])['origin']
+    assert runtime.live_api_permission(origin, '2', 'manage_packages')
+    if revocation in ('account', 'role'):
+        with h.service.engine.begin() as c:
+            c.execute(text('UPDATE test_user SET active=false WHERE id=2' if revocation == 'account' else
+                           'DELETE FROM test_user_roles WHERE user_id=2'))
+    else:
+        if revocation == 'api-key':
+            h.redis.delete(h.redis_key)
+        elif revocation == 'api-scope':
+            h.info['permissions'] = ['read_packages']
+            h.redis.set(h.redis_key, json.dumps(h.info))
+        elif revocation == 'api-referer':
+            h.info.update(method='referer', constraints=['trusted.example'])
+            h.redis.set(h.redis_key, json.dumps(h.info))
+        else:
+            h.info.update(method='ip', constraints=['192.0.2.222'])
+            h.redis.set(h.redis_key, json.dumps(h.info))
+    before = snapshot(h)
+    with h.client.application.app_context():
+        service = adapter.preview_service()
+        requests = ManagedRequests(service)
+        runtime = sys.modules['docassemble.webapp.packages.managed_requests']
+        runtime.continue_claim(service, requests.claim(request_id), h.client.application.secret_key, runtime.live_api_permission)
+    with h.service.engine.connect() as c:
+        row = c.execute(select(h.service.tables['change_request']).where(h.service.tables['change_request'].c.id == request_id)).mappings().one()
+    assert row['state'] == 'pending_approval' and row['failure']['code'] == 'forbidden'
+    assert row['attempt_id'] is None and row['revision_id'] is None
+    assert snapshot(h) == before
+    assert requests.discover() == []
+
+
+@pytest.mark.parametrize('scope', ['candidate', 'actor', 'action'])
+def test_continue_claim_bound_authorize_rejects_other_genuine_scope(api_http, monkeypatch, scope):
+    """Observe the installed scoped decision, then delegate to real publication."""
+    from docassemble.base.managed_requests import ManagedRequests, verify_context
+    h = api_http
+    runtime = sys.modules['docassemble.webapp.packages.managed_requests']
+    first = prepare(h, idempotency_key='bound-first').json
+    second = prepare(h, requirement='Another>=2', idempotency_key='bound-second').json
+    for reply in (first, second):
+        builder = h.service.claim(reply['candidate_id'])
+        assert h.service.publish_ready(builder, result(builder))
+    with h.client.application.app_context():
+        service = adapter.preview_service()
+        requests = ManagedRequests(service)
+        claim = requests.claim(first['request_id'])
+        with service.engine.connect() as c:
+            row = requests._row(c, claim.request_id)
+            context = verify_context(h.client.application.secret_key, row['authority_binding'])
+            assert runtime.live_api_permission(context['origin'], '2', 'manage_packages')
+            assert not runtime.live_api_permission(context['origin'], '1', 'manage_packages')
+        original_approve = service.approve
+        delegated = []
+        def observe_then_approve(*args, **kwargs):
+            with service.engine.begin() as c:
+                candidate = service._candidate(c, second['candidate_id'] if scope == 'candidate' else first['candidate_id'])
+                actor = '1' if scope == 'actor' else '2'
+                # The existing SQL policy accepts this genuine alternate candidate;
+                # only the scoped wrapper refuses it.
+                if scope == 'candidate':
+                    assert original_authorize(c, actor, 'approve', candidate)
+                assert service.authorize(c, actor, 'retry' if scope == 'action' else 'approve', candidate) is False
+                with pytest.raises(PreparationError, match='^forbidden$'):
+                    service._authorize(c, actor, 'retry' if scope == 'action' else 'approve', candidate)
+            published = original_approve(*args, **kwargs)
+            delegated.append(published)
+            return published
+        original_authorize = service.authorize
+        monkeypatch.setattr(service, 'approve', observe_then_approve)
+        runtime.continue_claim(service, claim, h.client.application.secret_key, runtime.live_api_permission)
+        assert len(delegated) == 1, 'instrumentation must delegate to real approve'
+        status = requests.status('2', first['request_id'])
+        assert status['state'] == 'applying' and status['attempt_id'] == delegated[0]['attempt_id']
+        assert requests.status('2', second['request_id'])['attempt_id'] is None
+
+
+@pytest.mark.parametrize('restriction', ['request', 'candidate', 'actor', 'fence', 'result_digest', 'key'])
+def test_continue_claim_publication_transaction_rejects_wrong_request_key_fence(api_http, monkeypatch, restriction):
+    """The production guard refuses exact bindings inside real approve's SQL txn."""
+    from dataclasses import replace
+    from docassemble.base.managed_requests import ManagedRequests
+    h = api_http
+    runtime = sys.modules['docassemble.webapp.packages.managed_requests']
+    replies = [prepare(h, requirement=requirement, idempotency_key=key).json
+               for requirement, key in [('Example>=2', 'guard-first'), ('Another>=2', 'guard-second')]]
+    for reply in replies:
+        builder = h.service.claim(reply['candidate_id'])
+        assert h.service.publish_ready(builder, result(builder))
+    with h.client.application.app_context():
+        service = adapter.preview_service()
+        requests = ManagedRequests(service)
+        claim = requests.claim(replies[0]['request_id'])
+        other = requests.claim(replies[1]['request_id'])
+        original_approve = service.approve
+        delegated = []
+        def observe_then_approve(actor, candidate, result_digest, key):
+            wrong = [actor, candidate, result_digest, key]
+            if restriction == 'actor':
+                wrong[0] = '1'
+            elif restriction == 'candidate':
+                wrong[1] = replies[1]['candidate_id']
+            elif restriction == 'result_digest':
+                wrong[2] = 'f' * 64
+            elif restriction == 'key':
+                wrong[3] = 'different-publication-key'
+            guard = service.request_guard
+            observed = []
+            def observe_guard(*args):
+                observed.append(True)
+                if restriction == 'fence':
+                    args[0].execute(update(requests.table).where(
+                        requests.table.c.id == claim.request_id).values(fence=claim.fence + 1))
+                return guard(*args)
+            service.request_guard = observe_guard
+            try:
+                if restriction in ('request', 'fence'):
+                    wrong_claim = other if restriction == 'request' else replace(claim, fence=claim.fence + 1)
+                    with service.engine.begin() as c:
+                        with pytest.raises(PreparationError, match='^request claim no longer authorized$'):
+                            requests.guard(c, wrong_claim, actor, candidate, result_digest, key)
+                    if restriction == 'request':
+                        wrong[3] = 'routine:' + other.request_id
+                with pytest.raises(PreparationError, match='^request claim no longer authorized$'):
+                    original_approve(*wrong)
+                assert observed == [True], 'real publication must invoke request_guard'
+            finally:
+                service.request_guard = guard
+            published = original_approve(actor, candidate, result_digest, key)
+            delegated.append(published)
+            return published
+        monkeypatch.setattr(service, 'approve', observe_then_approve)
+        runtime.continue_claim(service, claim, h.client.application.secret_key, runtime.live_api_permission)
+        assert len(delegated) == 1, 'instrumentation must delegate to real approve'
+        assert requests.status('2', claim.request_id)['attempt_id'] == delegated[0]['attempt_id']
+        assert requests.status('2', other.request_id)['attempt_id'] is None

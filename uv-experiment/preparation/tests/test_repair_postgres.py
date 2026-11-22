@@ -6,6 +6,7 @@ rewrites desired intent and a changed runtime observation invalidates approval.
 """
 # ruff: noqa: F811 -- explicit pytest fixture registration.
 import pytest
+from sqlalchemy import select
 
 from test_preparation_postgres import protocol, result, snapshot  # noqa: F401
 from test_publication_writers_postgres import publisher, adapter, intent  # noqa: F401
@@ -66,6 +67,16 @@ def test_repair_republishes_desired_intent_as_new_revision_and_bundle(bridge):
     assert status['intent_change']['requirement'] is None
     claim = service.claim(candidate)
     assert service.publish_ready(claim, repair_result(claim))
+    from docassemble.base.managed_requests import ManagedRequests
+    requests = ManagedRequests(service)
+    with service.engine.connect() as c:
+        before_get = list(c.execute(select(requests.table)).mappings())
+    read_only = client.get('/preview', query_string={'candidate_id': candidate}).json
+    assert read_only['state'] == 'queued' and not read_only['approval_supported']
+    assert read_only['attempt_id'] is None and read_only['publication'] is None
+    with service.engine.connect() as c:
+        assert list(c.execute(select(requests.table)).mappings()) == before_get
+    requests.discover()
     preview = client.get('/preview', query_string={'candidate_id': candidate}).json
     assert preview['approval_supported'] and not preview['stale']
     approved = client.post('/preview', json={'action': 'approve', 'candidate_id': candidate,
@@ -106,6 +117,16 @@ def test_changed_runtime_generation_invalidates_repair_approval(bridge):
     candidate = client.post('/preview', json={'operation': 'repair', 'idempotency_key': 'repair'}).json['id']
     claim = service.claim(candidate)
     assert service.publish_ready(claim, repair_result(claim))
+    from docassemble.base.managed_requests import ManagedRequests
+    requests = ManagedRequests(service)
+    with service.engine.connect() as c:
+        before_get = list(c.execute(select(requests.table)).mappings())
+    read_only = client.get('/preview', query_string={'candidate_id': candidate}).json
+    assert read_only['state'] == 'queued' and not read_only['approval_supported']
+    assert read_only['attempt_id'] is None and read_only['publication'] is None
+    with service.engine.connect() as c:
+        assert list(c.execute(select(requests.table)).mappings()) == before_get
+    requests.discover()
     preview = client.get('/preview', query_string={'candidate_id': candidate}).json
     with service.engine.begin() as connection:
         environment = service.tables['environment_state']

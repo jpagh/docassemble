@@ -311,3 +311,15 @@ def test_recovery_http_admission_does_not_authorize_runtime_jobs(tmp_path):
     stdout, stderr = child.communicate(timeout=5)
     assert child.returncode == 75, stdout + stderr
     assert not marker.exists()
+
+
+def test_consumer_subprocess_scrubs_all_playground_overlay_settings(tmp_path, monkeypatch):
+    import json
+    names = ('DA_PLAYGROUND_OVERLAY_ENABLED', 'DA_PLAYGROUND_SITE', 'DA_PLAYGROUND_RUNTIME_VENV', 'DA_PLAYGROUND_EXECUTOR_VENV')
+    for name in names:
+        monkeypatch.setenv(name, 'must-not-inherit')
+    Admission(tmp_path).open(consumers=True)
+    child = launch(tmp_path, [sys.executable, '-c', 'import os,json; print(json.dumps({k:v for k,v in os.environ.items() if k.startswith("DA_PLAYGROUND_")}))'])
+    stdout, stderr = child.communicate(timeout=5)
+    assert child.returncode == 0, stderr
+    assert json.loads(stdout) == {}

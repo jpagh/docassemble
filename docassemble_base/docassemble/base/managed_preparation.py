@@ -435,7 +435,7 @@ class Preparation:
             if assign_owner:
                 inputs['ownership_effects'].update(owner_id=actor, assignment=True, previous_owner_id=None)
             self._capture_approval_authority(connection, actor, inputs)
-            candidate_id = str(uuid.uuid4())
+            candidate_id = self._allocate_candidate(connection, actor, operation, idempotency_key, body_digest, inputs)
             connection.execute(self.tables['candidate'].insert().values(
                 id=candidate_id, requester_id=actor, operation=operation, request_digest=body_digest,
                 credential_request_binding=credential_binding, parent_id=environment['desired_revision_id'], **{key: environment[key] for key in GENERATIONS},
@@ -546,7 +546,7 @@ class Preparation:
             if references:
                 inputs['git_credentials'] = references
             self._capture_approval_authority(connection, actor, inputs)
-            candidate_id = str(uuid.uuid4())
+            candidate_id = self._allocate_candidate(connection, actor, 'config', idempotency_key, body_digest, inputs)
             connection.execute(self.tables['candidate'].insert().values(
                 id=candidate_id, requester_id=actor, operation='config', request_digest=body_digest,
                 parent_id=environment['desired_revision_id'], **{key: environment[key] for key in GENERATIONS},
@@ -599,7 +599,7 @@ class Preparation:
             if references:
                 inputs['git_credentials'] = references
             self._capture_approval_authority(connection, actor, inputs)
-            candidate_id = str(uuid.uuid4())
+            candidate_id = self._allocate_candidate(connection, actor, 'repair', idempotency_key, body_digest, inputs)
             connection.execute(self.tables['candidate'].insert().values(
                 id=candidate_id, requester_id=actor, operation='repair', request_digest=body_digest,
                 parent_id=environment['desired_revision_id'], **{key: environment[key] for key in GENERATIONS},
@@ -660,7 +660,7 @@ class Preparation:
             if references:
                 inputs['git_credentials'] = references
             self._capture_approval_authority(connection, actor, inputs)
-            candidate_id = str(uuid.uuid4())
+            candidate_id = self._allocate_candidate(connection, actor, 'upgrade', idempotency_key, body_digest, inputs)
             connection.execute(self.tables['candidate'].insert().values(
                 id=candidate_id, requester_id=actor, operation='upgrade', request_digest=body_digest,
                 parent_id=environment['desired_revision_id'], **{key: environment[key] for key in GENERATIONS},
@@ -728,7 +728,7 @@ class Preparation:
                       'change_operation': 'rollback', 'ownership_effects': {'identities': effects},
                       'rollback': {'revision_id': revision_id, 'snapshot': historical}}
             self._capture_approval_authority(connection, actor, inputs)
-            candidate_id = str(uuid.uuid4())
+            candidate_id = self._allocate_candidate(connection, actor, 'rollback', idempotency_key, body_digest, inputs)
             connection.execute(self.tables['candidate'].insert().values(
                 id=candidate_id, requester_id=actor, operation='rollback', request_digest=body_digest,
                 parent_id=environment['desired_revision_id'], **{key: environment[key] for key in GENERATIONS},
@@ -736,6 +736,14 @@ class Preparation:
             connection.execute(dedup.insert().values(actor_id=actor, operation='rollback', key=idempotency_key,
                                                    request_digest=body_digest, candidate_id=candidate_id))
             return candidate_id
+
+    def _allocate_candidate(self, connection, actor, operation, key, body_digest, inputs):
+        """Trusted request hook writes ahead on this same locked transaction."""
+        candidate_id = str(uuid.uuid4())
+        hook = getattr(self, 'request_write_ahead', None)
+        if hook is not None:
+            hook(connection, candidate_id, actor, operation, key, body_digest, inputs)
+        return candidate_id
 
     def _capture_approval_authority(self, connection, actor, inputs):
         """Preview-only authority does not enable publication."""
@@ -751,6 +759,8 @@ class Preparation:
                 raise PreparationError('candidate cannot be claimed')
             if candidate['state'] == 'preparing' and candidate['claim_until'] > now:
                 raise PreparationError('preparation busy')
+            if candidate['state'] == 'preparing' and self._tracked(connection, candidate_id):
+                raise PreparationError('tracked preparation cannot be relaunched')
             return self._claim(connection, candidate, now, lease_seconds)
 
     def claim_next(self, *, lease_seconds: int = 30) -> Claim | None:
@@ -763,9 +773,15 @@ class Preparation:
             now = self._now(connection)
             row = connection.execute(select(table).where(
                 (table.c.state == 'queued') |
-                ((table.c.state == 'preparing') & (table.c.claim_until <= now))
+                ((table.c.state == 'preparing') & (table.c.claim_until <= now) &
+                 ~select(self.tables['change_request'].c.id).where(
+                     self.tables['change_request'].c.candidate_id == table.c.id).exists())
             ).order_by(table.c.id).limit(1).with_for_update()).mappings().first()
             return self._claim(connection, dict(row), now, lease_seconds) if row else None
+
+    def _tracked(self, connection, candidate_id):
+        requests = self.tables['change_request']
+        return connection.scalar(select(requests.c.id).where(requests.c.candidate_id == candidate_id))
 
     def _claim(self, connection: Connection, candidate: dict[str, Any], now,
                lease_seconds: int) -> Claim:
@@ -1017,7 +1033,7 @@ class Preparation:
                 claim_until=now + timedelta(seconds=lease_seconds)))
             return True
 
-    def fail(self, claim: Claim) -> bool:
+    def fail(self, claim: Claim, *, error=None) -> bool:
         # Raw builder output may contain credentials; only a redacted terminal
         # state is retained by 05a1. Builder diagnostics belong to 05a2.
         with self.engine.begin() as connection:
@@ -1027,6 +1043,11 @@ class Preparation:
                 return False
             connection.execute(update(self.tables['candidate']).where(
                 self.tables['candidate'].c.id == candidate['id']).values(state='failed'))
+            from docassemble.base.managed_requests import preparation_refusal, refusal
+            requests = self.tables['change_request']
+            connection.execute(update(requests).where(requests.c.candidate_id == candidate['id'],
+                requests.c.state.in_(('queued', 'preparing'))).values(
+                    state='failed', failure=refusal(preparation_refusal(error)), updated_at=self._now(connection)))
             self._invalidate(connection, candidate['id'])
             return True
 
@@ -1062,12 +1083,15 @@ class Preparation:
                 'observed_generation': generation, 'committed_generation': acknowledged,
                 **({'config_save': save} if save is not None else {})}
 
-    def status(self, actor: str, candidate_id: str) -> dict[str, Any]:
+    def status(self, actor: str, candidate_id: str, *, read_only=False) -> dict[str, Any]:
         with self.engine.begin() as connection:
             environment = self._environment(connection)
             candidate = self._candidate(connection, candidate_id)
             self._authorize(connection, actor, 'status', candidate)
-            self._expire(connection, candidate, self._now(connection))
+            if not read_only:
+                self._expire(connection, candidate, self._now(connection))
+            elif candidate['state'] == 'ready' and candidate['expires_at'] <= self._now(connection):
+                candidate['state'] = 'expired'
             fresh = self._fresh(environment, candidate, connection)
             from docassemble.base.managed_rollback import disclosure as rollback_disclosure
             from docassemble.base.managed_direct import redact_direct_result

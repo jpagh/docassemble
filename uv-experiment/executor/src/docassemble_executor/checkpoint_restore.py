@@ -325,6 +325,8 @@ def rewind_database(service, paths, authority, document) -> dict:
         if 'observed_config' in revision:
             connection.execute(observed.insert().values(id=OBSERVED_CONFIG_ID,
                 generation=revision['observed_config_generation'], snapshot=revision['observed_config']))
+        from docassemble.base.managed_requests import fence_restored_requests
+        fence_restored_requests(connection, service.tables, service._now(connection))
         candidates = service.tables['candidate']
         connection.execute(update(candidates).where(candidates.c.state.in_(('queued', 'preparing', 'ready'))).values(
             state='cancelled', fence=candidates.c.fence + 1, claim_until=None))

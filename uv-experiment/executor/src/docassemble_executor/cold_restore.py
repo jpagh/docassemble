@@ -318,6 +318,8 @@ def establish_incarnation(service, paths: ExecutorPaths, authority: dict, report
         if (authority['incarnation'] in historical_hosts or
                 previous_restore and previous_restore['incarnation'] == authority['incarnation']):
             raise ColdRestoreError('new restore requires a fresh runtime incarnation')
+        from docassemble.base.managed_requests import fence_restored_requests
+        fence_restored_requests(connection, service.tables, service._now(connection))
         candidates = service.tables['candidate']
         connection.execute(update(candidates).where(candidates.c.state.in_(('queued', 'preparing', 'ready'))).values(
             state='cancelled', fence=candidates.c.fence + 1, claim_until=None))

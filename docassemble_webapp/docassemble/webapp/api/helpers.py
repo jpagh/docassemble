@@ -160,6 +160,11 @@ def get_api_key():
     return api_key
 
 
+def api_record_constraints_allow(info, clientip, referer):
+    from docassemble.base.managed_requests import api_record_constraints_allow as validate
+    return validate(info, clientip, referer)
+
+
 def api_verify(roles=None, permissions=None):
     api_key = get_api_key()
     if api_key is None:
@@ -183,32 +188,10 @@ def api_verify(roles=None, permissions=None):
     if not isinstance(info, dict):
         logmessage("api_verify: API information was in the wrong format")
         return False
-    if len(info['constraints']) > 0:
-        clientip = get_requester_ip(request)
-        if info['method'] == 'ip' and clientip not in info['constraints']:
-            logmessage("api_verify: IP address " + str(clientip) + " did not match")
-            return False
-        if info['method'] == 'referer':
-            if not request.referrer:
-                the_referer = request.headers.get('Origin', None)
-                if not the_referer:
-                    logmessage("api_verify: could not authorize based on referer because no referer provided")
-                    return False
-            else:
-                the_referer = request.referrer
-            matched = False
-            for constraint in info['constraints']:
-                constraint = re.sub(r'^[\*]+|[\*]+$', '', constraint)
-                constraint = re.escape(constraint)
-                constraint = re.sub(r'\\\*+', '.*', constraint)
-                the_referer = re.sub(r'\?.*', '', the_referer)
-                the_referer = re.sub(r'^https?://([^/]*)/', r'\1', the_referer)
-                if re.search(constraint, the_referer):
-                    matched = True
-                    break
-            if not matched:
-                logmessage("api_verify: authorization failure referer " + str(the_referer) + " could not be matched")
-                return False
+    if not api_record_constraints_allow(info, get_requester_ip(request),
+                                        request.referrer or request.headers.get('Origin')):
+        logmessage("api_verify: credential origin constraint failed")
+        return False
     user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).where(UserModel.id == user_id)).scalar()
     if user is None or user.social_id.startswith('disabled$'):
         logmessage("api_verify: user does not exist")

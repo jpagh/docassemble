@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import update
 
 from test_preparation_postgres import SOURCE, protocol  # noqa: F401
+from test_publication_writers_postgres import adapter
 from docassemble_executor.preparation import PreparationError
 from docassemble_executor.registry_builder import verify_retained
 
@@ -36,7 +37,7 @@ def test_private_index_retained_readiness_requires_redacted_binding_preview(prot
     status = protocol.status('alice', candidate)
     assert status['preview'] == ready
     assert status['installation_requested'] is False
-    assert 'DISPOSABLE_PRIVATE_TOKEN' not in json.dumps(status, default=str)
+    assert 'DISPOSABLE_PRIVATE_TOKEN' not in json.dumps(adapter.json_response_payload(status), default=str)
     with protocol.engine.connect() as connection:
         environment = protocol._environment(connection)
         assert environment['snapshot'] == baseline

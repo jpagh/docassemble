@@ -209,3 +209,31 @@ def test_checkpoint_completion_fsync_skips_image_owned_directories(tmp_path):
     source = (Path(__file__).resolve().parents[1] / 'src/docassemble_executor/checkpoint_restore.py').read_text()
     assert 'image_owned = image_owned_directories(restored_document)' in source
     assert source.index('if target in image_owned:') > source.index('image_owned = image_owned_directories')
+
+
+@pytest.mark.parametrize('same_host', [False, True])
+def test_cold_restore_files_neither_recreates_nor_prunes_external_playground_overlay(tmp_path, same_host):
+    archive = tmp_path / 'files.tar'
+    with tarfile.open(archive, 'w') as output:
+        content = b'ordinary source user data'
+        info = tarfile.TarInfo('files/ordinary-playground-source')
+        info.size = len(content)
+        info.uid, info.gid = os.getuid(), os.getgid()
+        output.addfile(info, io.BytesIO(content))
+        configuration = b'db: {}\n'
+        config_info = tarfile.TarInfo('config.yml')
+        config_info.size = len(configuration)
+        config_info.uid, config_info.gid = os.getuid(), os.getgid()
+        output.addfile(config_info, io.BytesIO(configuration))
+    overlay = tmp_path / 'playground-site'
+    if same_host:
+        overlay.mkdir()
+        (overlay / 'active.json').write_text('scratch, not rollback history')
+    paths = replace(ExecutorPaths.from_env(), da_root=tmp_path / 'restored-root',
+                    config_file=tmp_path / 'restored-root/config/config.yml')
+    paths.da_root.mkdir()
+    restore_files(archive, paths)
+    assert (paths.da_root / 'files/ordinary-playground-source').read_bytes() == content
+    assert overlay.exists() is same_host
+    if same_host:
+        assert (overlay / 'active.json').read_text() == 'scratch, not rollback history'

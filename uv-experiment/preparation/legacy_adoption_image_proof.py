@@ -4,6 +4,7 @@ Only the initial legacy installation is synthetic. No managed baseline/candidate
 publication, attempt or successful runtime observation is seeded for adoption.
 """
 import json
+from response_payload import json_response_payload
 import os
 from pathlib import Path
 import sys
@@ -27,7 +28,7 @@ DESCRIPTOR = Path('/etc/docassemble/qualified-image/baseline.json')
 
 
 def save(name, value):
-    (ROOT / name).write_text(json.dumps(value, sort_keys=True, indent=2, default=str))
+    (ROOT / name).write_text(json.dumps(json_response_payload(value), sort_keys=True, indent=2, default=str))
 
 
 def main(action):

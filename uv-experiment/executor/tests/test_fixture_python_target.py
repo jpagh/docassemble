@@ -104,7 +104,7 @@ def test_primary_build_pair_preflight_precedes_copy_and_frozen_sync(tmp_path, co
     helper = 'check_python_target() {' + helper + '\n}\n'
     helper = helper.replace("['/opt/docassemble-executor/src', '/docassemble_base']",
         repr([str(ROOT / 'uv-experiment/executor/src'), str(ROOT / 'docassemble_base')]))
-    executable = 'UV_PROJECT_ENVIRONMENT="$EXECUTOR_VENV" uv sync --frozen --project /opt/docassemble-executor'
+    executable = 'UV_PROJECT_ENVIRONMENT="$EXECUTOR_VENV" uv sync --frozen --link-mode copy --project /opt/docassemble-executor'
     core = 'UV_PROJECT_ENVIRONMENT="$RUNTIME_VENV" uv sync --frozen --project "$BUNDLE_ROOT/core-r1"'
     variant = 'UV_PROJECT_ENVIRONMENT="$RUNTIME_VENV" uv sync --frozen --no-build --project "$BUNDLE_ROOT/$name"'
     command = {'executor': executable, 'core-build': core, 'runtime-variant': variant}[consumer]

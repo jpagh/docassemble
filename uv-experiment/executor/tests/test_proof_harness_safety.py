@@ -354,7 +354,7 @@ def test_successful_required_export_and_verified_cleanup_pass(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize('phase', [
-    'config_publication', 'zip_install', 'playground_install', 'git_install',
+    'config_publication', 'zip_install', 'git_install',
     'private_git', 'private_index_credentials', 'direct_url',
 ])
 def test_source_qualification_owns_database_and_runs_whole_proof_as_worker(monkeypatch, tmp_path, phase):
@@ -796,3 +796,51 @@ def test_boot_failed_gate_requires_unchanged_verified_audit(monkeypatch, solves,
     else:
         with pytest.raises(module.Failure):
             exec(code, namespace)
+
+
+@pytest.mark.parametrize('mode,failure,drift', [
+    ('normal', None, False), ('fail-fast', None, False), ('only-all', None, False),
+    ('fail-fast', 0, False), ('fail-fast', 2, False), ('normal', 2, False),
+    ('normal', None, True), ('only-subset', None, False),
+])
+def test_qualification_fail_fast_is_diagnostic_and_preserves_aggregate_gate(monkeypatch, tmp_path, capsys, mode, failure, drift):
+    module = load('run-qualification', monkeypatch)
+    instances = []
+    class FakeRun:
+        def __init__(self, evidence, image):
+            self.evidence, self.results, self.inventory_calls = evidence, [], 0
+            instances.append(self)
+        def inventory(self):
+            self.inventory_calls += 1
+            return {'protected': 'changed' if drift and self.inventory_calls == 2 else 'unchanged'}
+        def command(self, argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, '{}', '')
+        def phase(self, name):
+            row = {'phase': name, 'exit': 9 if failure is not None and name == module.PHASES[failure] else 0}
+            self.results.append(row)
+            return row
+    monkeypatch.setattr(module, 'Run', FakeRun)
+    monkeypatch.setattr(module, 'resources', lambda *_: (set(), set()))
+    monkeypatch.setattr(module, 'source_hashes', lambda: {'source': 'unchanged'})
+    destination = tmp_path / 'qualification'
+    argv = ['--image', 'fixture', '--evidence', str(destination)]
+    selected = list(module.PHASES)
+    if mode == 'fail-fast':
+        argv += ['--fail-fast']
+    elif mode.startswith('only-'):
+        selected = selected if mode == 'only-all' else selected[:2]
+        argv += ['--only', *selected]
+    result = module.main(argv)
+    run = instances[0]
+    expected = selected[:failure + 1] if mode == 'fail-fast' and failure is not None else selected
+    assert [row['phase'] for row in run.results] == expected
+    assert run.inventory_calls == 2
+    summary = json.loads((destination / 'summary.json').read_text())
+    assert summary['results'] == run.results
+    assert summary['missing_phases'] == sorted(set(module.PHASES) - set(expected))
+    assert summary['sources_and_protected_services_unchanged'] is (not drift)
+    qualified = mode == 'normal' and failure is None and not drift
+    assert summary['container_gates_passed'] is qualified
+    assert result == (0 if qualified else 1)
+    output = capsys.readouterr().out
+    assert ('STOP fail-fast:' in output) is (mode == 'fail-fast' and failure is not None)

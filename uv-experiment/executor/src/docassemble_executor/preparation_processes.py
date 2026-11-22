@@ -35,6 +35,12 @@ class ProcessBuild:
         try:
             return json.loads((self.directory / 'result.json').read_text())
         except (OSError, ValueError):
+            from docassemble.base.managed_requests import PREPARATION_REFUSALS
+            failure = self.directory / 'failure.json'
+            if failure.is_file():
+                error = json.loads(failure.read_text()).get('error')
+                if error in PREPARATION_REFUSALS:
+                    raise PreparationError(error) from None
             raise PreparationError('direct preparation worker failed') from None
 
 
@@ -69,7 +75,9 @@ class ProcessWorkers:
                             self.preparation.engine.dispose(close=False)
                             ContainerWorkers._write(directory / 'result.json', build())
                             os._exit(0)
-                        except BaseException:
+                        except BaseException as error:
+                            from docassemble.base.managed_requests import preparation_refusal
+                            ContainerWorkers._write(directory / 'failure.json', {'error': preparation_refusal(error)})
                             os._exit(1)
                     # Builder return/exit is insufficient: wait for every adopted
                     # descendant, including daemonized grandchildren, to exit.

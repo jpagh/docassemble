@@ -54,6 +54,26 @@ def preparation_tables(prefix='', metadata=None):
         CheckConstraint("state IN ('queued','preparing','ready','published','cancelled','expired','failed')"),
         CheckConstraint("(result IS NULL AND result_digest IS NULL AND ready_at IS NULL AND expires_at IS NULL) OR "
                         "(result IS NOT NULL AND result_digest IS NOT NULL AND ready_at IS NOT NULL AND expires_at IS NOT NULL)"))
+    tables['change_request'] = table('change_request',
+        Column('id', String(255), primary_key=True),
+        Column('actor_id', String(255), nullable=False), Column('operation', String(255), nullable=False),
+        Column('kind', Text, nullable=False), Column('key', String(255), nullable=False),
+        Column('request_digest', Text, nullable=False),
+        Column('parent_request_id', String(255), ref('change_request')),
+        Column('candidate_id', String(255), ForeignKey(prefix + 'managed_candidate.id',
+               deferrable=True, initially='DEFERRED'), nullable=False),
+        Column('authority_binding', JSON, nullable=False), Column('state', Text, nullable=False),
+        Column('result_digest', Text), Column('publication_key', String(255), nullable=False),
+        Column('revision_id', String(255), ref('revision')),
+        Column('attempt_id', String(255), ref('installation_attempt')),
+        Column('fence', BigInteger, nullable=False), Column('claim_until', DateTime(timezone=True)),
+        Column('claim_owner', String(255)), Column('failure', JSON), Column('outcome', Text),
+        Column('created_at', DateTime(timezone=True), nullable=False),
+        Column('updated_at', DateTime(timezone=True), nullable=False),
+        UniqueConstraint('actor_id', 'operation', 'kind', 'key'),
+        CheckConstraint("kind IN ('routine','prepare','approve','retry')"),
+        CheckConstraint("state IN ('queued','preparing','applying','applied','failed','pending_approval')"),
+        CheckConstraint('(revision_id IS NULL) = (attempt_id IS NULL)'))
     tables['request_deduplication'] = table('request_deduplication',
         Column('actor_id', String(255), primary_key=True), Column('operation', String(255), primary_key=True),
         Column('key', String(255), primary_key=True), Column('request_digest', Text, nullable=False),
@@ -90,6 +110,8 @@ def preparation_tables(prefix='', metadata=None):
                              ('candidate', (guards[1],))):
         for statement in statements:
             event.listen(tables[name], 'after_create', DDL(statement).execute_if(dialect='postgresql'))
+    for statement in request_guard_sql(prefix):
+        event.listen(tables['change_request'], 'after_create', DDL(statement).execute_if(dialect='postgresql'))
     return tables
 
 
@@ -147,3 +169,42 @@ def readiness_guard_sql(prefix=''):
         f'CREATE TRIGGER managed_revision_immutable BEFORE UPDATE OR DELETE ON {revision} '
         f'FOR EACH ROW EXECUTE FUNCTION {function}()',
     ]
+
+
+def request_guard_sql(prefix=''):
+    """Control history is retained; terminal outcomes and bound identities never change."""
+    if not all(char.isalnum() or char == '_' for char in prefix):
+        raise ValueError('invalid database table prefix')
+    relation = '"' + prefix + 'managed_change_request"'
+    function = '"' + prefix + 'managed_request_immutable"'
+    return [f'''CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'request history is retained'; END IF;
+        IF NEW.id IS DISTINCT FROM OLD.id OR NEW.actor_id IS DISTINCT FROM OLD.actor_id OR
+           NEW.operation IS DISTINCT FROM OLD.operation OR NEW.kind IS DISTINCT FROM OLD.kind OR
+           NEW.key IS DISTINCT FROM OLD.key OR NEW.request_digest IS DISTINCT FROM OLD.request_digest OR
+           NEW.candidate_id IS DISTINCT FROM OLD.candidate_id OR
+           NEW.parent_request_id IS DISTINCT FROM OLD.parent_request_id OR
+           NEW.authority_binding::jsonb IS DISTINCT FROM OLD.authority_binding::jsonb OR
+           NEW.publication_key IS DISTINCT FROM OLD.publication_key OR
+           (OLD.result_digest IS NOT NULL AND NEW.result_digest IS DISTINCT FROM OLD.result_digest) OR
+           (OLD.attempt_id IS NOT NULL AND (NEW.attempt_id IS DISTINCT FROM OLD.attempt_id OR
+                                            NEW.revision_id IS DISTINCT FROM OLD.revision_id)) THEN
+          RAISE EXCEPTION 'request binding is immutable';
+        END IF;
+        IF OLD.state IN ('applied','failed','pending_approval') AND
+           (NEW.state IS DISTINCT FROM OLD.state OR NEW.outcome IS DISTINCT FROM OLD.outcome OR
+            NEW.failure::jsonb IS DISTINCT FROM OLD.failure::jsonb) THEN
+          RAISE EXCEPTION 'terminal request is immutable';
+        END IF;
+        IF NEW.state <> OLD.state AND NOT (
+          (OLD.state = 'queued' AND NEW.state IN ('preparing','applying','failed')) OR
+          (OLD.state = 'preparing' AND NEW.state IN ('applying','failed','pending_approval')) OR
+          (OLD.state = 'applying' AND NEW.state IN ('applied','failed','pending_approval'))
+        ) THEN RAISE EXCEPTION 'invalid request transition'; END IF;
+        RETURN NEW;
+      END $$''',
+      f'CREATE TRIGGER managed_request_immutable BEFORE UPDATE OR DELETE ON {relation} '
+      f'FOR EACH ROW EXECUTE FUNCTION {function}()',
+      f'CREATE UNIQUE INDEX "{prefix}managed_request_candidate" ON {relation} (candidate_id) '
+      "WHERE kind IN ('routine','prepare')"]

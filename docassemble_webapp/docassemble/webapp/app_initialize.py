@@ -133,6 +133,11 @@ def init_app(the_app):
             import docassemble.webapp.packages.api
         import docassemble.webapp.packages.views
         the_app.register_blueprint(packages_bp)
+    # Deliberately separate managed package-only scratch surface, even disabled.
+    from docassemble.base.managed import managed_installation
+    if managed_installation() and not RECOVERY_MODE:
+        from docassemble.webapp.develop.overlay import playground_overlay_bp
+        the_app.register_blueprint(playground_overlay_bp)
     # develop blueprint
     if the_app.config['ENABLE_PLAYGROUND']:
         from docassemble.webapp.develop import develop_bp

@@ -10,7 +10,6 @@ from docassemble.webapp.config import (
 from docassemble.base.interview_cache import get_interview
 from docassemble.base.language.control import set_language, set_locale, update_locale
 from docassemble.webapp.develop.helpers import (
-    copy_playground_modules,
     write_pypirc,
     make_necessary_dirs,
     compute_base_words,
@@ -119,8 +118,9 @@ def initialize(app):
                     try:
                         get_interview(yaml_filename)
                     except:
-                        pass
+                        logmessage('Optional preload unavailable: ' + str(yaml_filename) + '; scratch packages are not startup dependencies')
             if app.config['ENABLE_PLAYGROUND']:
+                from docassemble.webapp.develop.helpers import copy_playground_modules
                 try:
                     copy_playground_modules()
                 except BaseException as err:

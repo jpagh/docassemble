@@ -810,13 +810,29 @@ def safe_boot_failure(error: Exception) -> str:
 
 def boot(paths: ExecutorPaths, force: str | None = None) -> int:
     """Independent bootstrap remains observable before any runtime use."""
+    activation = os.environ.pop('DA_CAPTURE_CONTROL_RESUMPTION', None)
+    capture_session = None
+    if activation == 'true':
+        try:
+            from .resumption_capture import begin_boot_capture
+            capture_session = begin_boot_capture(activation)
+        except Exception:
+            pass  # Optional evidence setup cannot divert ordinary startup.
     bootstrap_status = {'mode': MODE_MAINTENANCE, 'normal_ready': False,
                         'recovery_available': False, 'detail': 'independent boot validation in progress'}
     from .status import read_status_file
 
     admission = Admission(paths.state_dir)
-    maintenance = start_ingress(paths.web_port, paths.backend_port, admission,
-                                lambda: read_status_file(paths.status_file) or bootstrap_status)
+    try:
+        maintenance = start_ingress(paths.web_port, paths.backend_port, admission,
+                                    lambda: read_status_file(paths.status_file) or bootstrap_status)
+    except Exception:
+        if capture_session is not None:
+            try:
+                capture_session.close()
+            except Exception:
+                pass
+        raise
     context = None
     try:
         admission.close('independent boot validation')
@@ -843,7 +859,7 @@ def boot(paths: ExecutorPaths, force: str | None = None) -> int:
                     from .image_migration import observe_migration
                     observe_migration(context, locked=True)
                     context.journal = Journal.load(paths.journal_file)
-                observed = reconcile_published_boot(context)
+                observed = reconcile_published_boot(context, capture_session=capture_session)
                 mode = observed['mode']
             else:
                 from .infrastructure import backup_admission
@@ -874,6 +890,12 @@ def boot(paths: ExecutorPaths, force: str | None = None) -> int:
                     mode = run_normal(context)
                 else:
                     mode = run_maintenance(context, decision.reason)
+        if capture_session is not None:
+            try:
+                if not capture_session.sealed:
+                    capture_session.close()
+            except Exception:
+                pass
         if os.environ.get('DA_DURABLE_WORK_STORE') and published_boot:
             if not os.environ.get('DA_QUALIFIED_IMAGE_BASELINE'):
                 raise ValueError('durable polling requires a provisioned qualified image bridge')
@@ -883,6 +905,11 @@ def boot(paths: ExecutorPaths, force: str | None = None) -> int:
                 if started.returncode != 0:
                     raise ValueError('durable polling supervision unavailable')
     except (OSError, ValueError, KeyError, TypeError, AttributeError, YAMLError, subprocess.SubprocessError) as error:
+        if capture_session is not None:
+            try:
+                capture_session.close()
+            except Exception:
+                pass
         detail = safe_boot_failure(error)
         log(detail)
         bootstrap_status['detail'] = detail
@@ -914,6 +941,11 @@ def boot(paths: ExecutorPaths, force: str | None = None) -> int:
     try:
         return executor.run()
     finally:
+        if capture_session is not None:
+            try:
+                capture_session.close()
+            except Exception:
+                pass
         maintenance.shutdown()
         maintenance.server_close()
 

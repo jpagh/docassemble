@@ -1,21 +1,15 @@
 """Source-named regressions at proof seams; no containers, SQL, network or uv."""
 import ast
 import base64
-from contextlib import nullcontext
 import importlib.util
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, quote_plus
 
 import pytest
-from sqlalchemy import select, text
-
-from docassemble.base.managed_publication import Publication
-from docassemble.base.managed_records import preparation_tables
-
 
 PREPARATION = Path(__file__).resolve().parents[2] / 'preparation'
 
@@ -36,69 +30,27 @@ def diagnostics():
     return module.frozen_apply_failure
 
 
-@pytest.mark.parametrize('previous', [None, '', '/configured/worker/artifacts'])
-@pytest.mark.parametrize('failure', [None, 'prepare_zip', 'approve'])
-def test_playground_install_proof_matches_publication_store_and_restores_environment(
-        monkeypatch, tmp_path, previous, failure):
-    if previous is None:
-        monkeypatch.delenv('DA_EXECUTOR_ARTIFACT_ROOT', raising=False)
-    else:
-        monkeypatch.setenv('DA_EXECUTOR_ARTIFACT_ROOT', previous)
-    tree = proof_tree('playground_install_proof')
-    preparation = next(node for node in ast.walk(tree) if isinstance(node, ast.Try) and
-                       any(isinstance(child, ast.Name) and child.id == 'previous_artifact_root'
-                           for statement in node.finalbody for child in ast.walk(statement)))
-    previous_assignment = next(node for node in ast.walk(tree) if isinstance(node, ast.Assign) and
-                               isinstance(node.targets[0], ast.Name) and
-                               node.targets[0].id == 'previous_artifact_root')
-    override = next(node for node in ast.walk(tree) if isinstance(node, ast.Assign) and
-                    isinstance(node.targets[0], ast.Subscript) and
-                    isinstance(node.targets[0].slice, ast.Constant) and
-                    node.targets[0].slice.value == 'DA_EXECUTOR_ARTIFACT_ROOT')
-    store = tmp_path / 'artifacts'
-    core = {'packaging': {'version': '25.0', 'source_digest': 'core'}}
-    result = {'bundle': {'inventory': {**core, 'docassemble-example': {'version': '1.0'}}},
-              'desired_diff': {'docassemble-example': {'before': None, 'after': {'version': '1.0'}}},
-              'runtime_diff': {'docassemble-example': {'before': None, 'after': {'version': '1.0'}}}}
-    stages = []
-    def stage(name):
-        stages.append(name)
-        assert os.environ['DA_EXECUTOR_ARTIFACT_ROOT'] == str(store)
-        assert Publication._artifact_material_matches(
-            {'inputs': {'material_stores': {'artifact': str(store)}}},
-            {'path': str(store / 'digest')}, 'digest')
-        if name == failure:
-            raise RuntimeError('injected ' + name)
-    def prepare_zip(*args, artifact_root, **kwargs):
-        stage('prepare_zip')
-        assert artifact_root == store
-        return 'candidate'
-    def claim(*args, **kwargs):
-        stage('claim')
-        return SimpleNamespace(inputs={})
-    def builder(*args, artifact_root, **kwargs):
-        assert artifact_root == store
-        return SimpleNamespace(build=lambda _: (stage('build'), result)[1])
-    service = SimpleNamespace(
-        prepare_zip=prepare_zip, claim=claim,
-        publish_ready=lambda *args: (stage('publish_ready'), True)[1],
-        status=lambda *args: (stage('status'), {'approval_supported': True, 'result_digest': 'result'})[1],
-        approve=lambda *args: (stage('approve'), {'revision_id': 'published'})[1])
-    namespace = dict(os=os, root=tmp_path, store=store, core=core, service=service, uv='uv',
-                     Path=Path, RegistryBuilder=builder, select=select, text=text,
-                     tables=preparation_tables('proof_'),
-                     engine=SimpleNamespace(connect=lambda: nullcontext(SimpleNamespace(
-                         scalar=lambda query: 0 if 'count(*)' in str(query) else 'baseline'))),
-                     generator=lambda _: {'make_package_zip': lambda *args, **kwargs:
-                                          nullcontext(SimpleNamespace(name=str(tmp_path / 'package.zip')))},
-                     package_info=lambda **kwargs: kwargs, author_info=lambda: {})
-    if failure:
-        with pytest.raises(RuntimeError, match='injected ' + failure):
-            execute([previous_assignment, override, preparation], namespace)
-    else:
-        execute([previous_assignment, override, preparation], namespace)
-        assert stages == ['prepare_zip', 'claim', 'build', 'publish_ready', 'status', 'approve']
-    assert os.environ.get('DA_EXECUTOR_ARTIFACT_ROOT') == previous
+def test_playground_proof_keeps_separate_scratch_control_and_fence_topologies():
+    source = (PREPARATION / 'playground_install_proof.py').read_text()
+    assert 'QualifiedPublication' not in source and 'RegistryBuilder' not in source.replace('not observed by RegistryBuilder', '')
+    assert 'prepare_zip' not in source
+    assert "'/api/playground_overlay'" in source
+    assert 'inspect_environment(paths.runtime_venv)' in source
+    assert 'verify_checkpoint' in source
+    assert 'scratch-startup-sentinel' in source
+    assert 'Playground package could not be loaded' in source
+    runner = (PREPARATION.parent / 'run-playground-install-proof.py').read_text()
+    assert "['docker', 'restart', name]" in runner
+    assert 'refuse_existing(run, containers=NAMES)' in runner and 'cleanup(run, containers=NAMES)' in runner
+    tree = ast.parse(runner)
+    names = next(node for node in tree.body if isinstance(node, ast.Assign) and
+                 any(isinstance(target, ast.Name) and target.id == 'NAMES' for target in node.targets))
+    assert len(ast.literal_eval(names.value)) == 6
+    assert "'DA_DURABLE_WORK_STORE=/var/lib/docassemble-build/qualified-retained'" in runner
+    assert "expected='maintenance'" in runner
+    assert 'timeout=600' in runner
+    generic = (PREPARATION / 'source_qualification_proof.py').read_text()
+    assert "'playground_install'" not in generic
 
 
 @pytest.mark.parametrize('proof', ['git_install_proof', 'private_git_proof'])
@@ -311,3 +263,33 @@ def test_frozen_apply_diagnostics_fails_closed_when_url_redaction_raises(monkeyp
     assert output == ('cold offline apply failed (exit 2)\n'
                       'stdout:\n[redacted diagnostic]\nstderr:\nsafe context')
     assert 'secret' not in output and 'fixture-token' not in output
+
+
+def test_playground_install_proof_argv_is_root_kernel_evidence_not_web_log():
+    source = (PREPARATION / 'playground_install_proof.py').read_text()
+    witness = (PREPARATION / 'playground_exec_witness.py').read_text()
+    runner = (PREPARATION.parent / 'run-playground-install-proof.py').read_text()
+    assert 'WITNESS_FILE.read_text()' in source
+    assert "(SITE / 'overlay-install.log').read_text()" not in source
+    assert "row['witness_uid'] == 0" in source
+    assert 'os.geteuid() != 0' in witness
+    assert "output.parent.mkdir(mode=0o700" in witness
+    assert 'os.O_EXCL | os.O_NOFOLLOW, 0o600' in witness
+    assert 'TRACE_OPTIONS' in witness and 'GET_EVENT_MESSAGE' in witness
+    assert "(proc / 'cmdline').read_bytes()" in witness
+    assert "(proc / 'exe').resolve() == UV" in witness
+    assert 'os.waitstatus_to_exitcode(status)' in witness
+    assert "b'gunicorn'" in witness
+    assert "'--cap-add', 'SYS_PTRACE'" in runner
+    assert "'--security-opt', 'seccomp=unconfined'" in runner
+
+
+def test_playground_image_proof_explicit_initializer_and_missing_slot_restart():
+    source = (PREPARATION / 'playground_install_proof.py').read_text()
+    assert "modules:\\n  - docassemble.Broken26\\n" in source
+    assert "catalog[missing_slot['name']] = missing_slot" in source
+    assert "'slot': 'f' * 32" in source
+    assert "{'package': 'docassemble-missingslot26'}" in source
+    assert "'--no-build-isolation' in row['argv']" in source
+    assert "Path(row['argv'][-1]).suffix == '.whl'" in source
+    assert "SITE in Path(row['argv'][row['argv'].index('--target') + 1]).resolve().parents" in source

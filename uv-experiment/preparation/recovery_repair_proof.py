@@ -7,6 +7,7 @@ import hashlib
 import http.cookiejar
 from html import unescape
 import json
+from response_payload import json_response_payload
 from pathlib import Path
 import re
 import shlex
@@ -821,7 +822,7 @@ def main(action):
             projection = safe_observation(last)
             projection.update(stage=stage, event=label or 'poll')
             with (core.ROOT / 'browser-repair-observations.jsonl').open('a') as handle:
-                handle.write(json.dumps(projection, default=str, sort_keys=True) + '\n')
+                handle.write(json.dumps(json_response_payload(projection), default=str, sort_keys=True) + '\n')
             last_saved, last_stage = time.monotonic(), stage
         if label:
             save_observation('browser-repair-' + label + '.json', last)

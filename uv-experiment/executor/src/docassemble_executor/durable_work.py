@@ -6,6 +6,7 @@ Supervisor restart is not permission to reclaim it or retry schema/setup.
 from __future__ import annotations
 
 import os
+import fcntl
 from pathlib import Path
 import time
 
@@ -95,6 +96,45 @@ def publish_live_status(installation: Installation, paths: ExecutorPaths) -> Non
             runtime_state='locked' if ready else 'unknown'))
 
 
+def continue_requests(installation: Installation, paths: ExecutorPaths) -> None:
+    """Discovery observes SQL; only an existing admitted finite runtime publishes.
+
+    A single guardian-held singleton survives wrapper crashes and excludes a
+    second launcher even after SQL claim expiry. No installation occurs here.
+    """
+    from .request_continuation import receipt_directory
+    receipt_directory(paths.state_dir)
+    # Serialize discovery/launch/receipt write across both supervised observers.
+    # A separate guardian singleton still survives this wrapper's death.
+    with (paths.state_dir / 'managed-request-discovery.lock').open('a') as slot:
+        try:
+            fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        _continue_requests(installation, paths)
+
+
+def _continue_requests(installation: Installation, paths: ExecutorPaths) -> None:
+    from docassemble.base.managed_requests import ManagedRequests
+    from .consumers import run_consumer
+    from .request_continuation import consume_timeout_receipts, receipt_directory, write_timeout_receipt
+    requests = ManagedRequests(installation)
+    pending = consume_timeout_receipts(requests, paths.state_dir)
+    if pending:
+        return  # SQL unavailable/locked: never block launch discovery on it.
+    for request_id in requests.discover():
+        if request_id in pending or (receipt_directory(paths.state_dir) / (request_id + '.json')).exists():
+            continue
+        captured = requests.launch_binding(request_id)
+        singleton = paths.state_dir / 'managed-request-continuation.lock'
+        singleton.touch(exist_ok=True)
+        exit_code = run_consumer(paths, [str(paths.runtime_venv / 'bin/python'), '-m',
+            'docassemble.webapp.packages.managed_requests', '--once', '--request-id', request_id],
+            wait=False, allow_nested=False, launch=False, singleton=singleton,
+            log_file=paths.log_dir / 'managed-request-continuation.log')
+        write_timeout_receipt(paths.state_dir, singleton, captured, exit_code)
+
+
 def run_durable_work(paths: ExecutorPaths, kind: str) -> None:
     store = Path(os.environ['DA_DURABLE_WORK_STORE'])
     baseline = Path(os.environ['DA_QUALIFIED_IMAGE_BASELINE'])
@@ -148,7 +188,10 @@ def run_durable_work(paths: ExecutorPaths, kind: str) -> None:
                         result = 'mutation-busy'
                 else:
                     result = 'preparation-exit-' + str(guarded_preparation_once(paths, preparation_arguments, env=preparation_env))
+                if kind == 'preparation':
+                    continue_requests(installation, paths)
                 if kind == 'installation' and not mutation_busy:
+                    continue_requests(installation, paths)
                     publish_live_status(installation, paths)
                 print(result, flush=True)
             except Exception:

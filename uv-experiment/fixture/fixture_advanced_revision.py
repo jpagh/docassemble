@@ -10,7 +10,7 @@ import sqlalchemy as sa
 revision = 'fixture_advanced_revision'
 # Must follow the current production head; branching from the same parent would
 # create two Alembic heads, which fresh initialization now refuses.
-down_revision = '05b500000001'
+down_revision = '027000000001'
 branch_labels = None
 depends_on = None
 

@@ -129,6 +129,19 @@ def start_web(paths: ExecutorPaths, recovery: bool, env_extra: dict[str, str] | 
                  'DA_MANAGED_SECRET_ROOT', 'DA_MANAGED_WEB_SECRET_ROOT', 'DA_EXECUTOR_ARTIFACT_ROOT'):
         env.pop(name, None)
     env.update(ingress)
+    # Operator capability only in normal web; invalid/empty settings are not boot errors.
+    for name in ('DA_PLAYGROUND_OVERLAY_ENABLED', 'DA_PLAYGROUND_SITE'):
+        env.pop(name, None)
+        if not recovery and name in os.environ:
+            env[name] = os.environ[name]
+    if not recovery:
+        env['DA_PLAYGROUND_RUNTIME_VENV'] = str(paths.runtime_venv)
+        env['DA_PLAYGROUND_EXECUTOR_VENV'] = str(paths.da_root / 'executor-venv')
+        env['DA_ROOT'] = str(paths.da_root)
+        for name in ('DA_BUNDLE_DIR', 'DA_INDEX_CREDENTIAL_ROOT', 'DA_DURABLE_WORK_STORE',
+                     'UV_CACHE_DIR', 'UV_PYTHON_INSTALL_DIR', 'DA_QUALIFIED_IMAGE_BASELINE'):
+            if name in os.environ:
+                env[name] = os.environ[name]
     # Options are passed through GUNICORN_CMD_ARGS, not argv: docassemble's
     # configuration loader treats file paths in sys.argv as a config file, and
     # an existing access-log path would be mistaken for one.

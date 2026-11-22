@@ -244,6 +244,18 @@ def test_qualified_http_rollback_acknowledgement_and_assignment_replay(publisher
     candidate = response.json['candidate_id']
     claim = service.claim(candidate)
     assert service.publish_ready(claim, result_for(claim.inputs))
+    # Public tracked core/config prepares are settled by durable discovery; GET
+    # is deliberately read-only and cannot supply the old observation mutation.
+    from docassemble.base.managed_requests import ManagedRequests
+    requests = ManagedRequests(service)
+    with service.engine.connect() as c:
+        before_get = list(c.execute(select(requests.table)).mappings())
+    read_only = client.get('/preview', query_string={'candidate_id': candidate}).json
+    assert read_only['state'] == 'queued' and not read_only['approval_supported']
+    assert read_only['attempt_id'] is None and read_only['publication'] is None
+    with service.engine.connect() as c:
+        assert list(c.execute(select(requests.table)).mappings()) == before_get
+    requests.discover()
     preview = client.get('/preview', query_string={'candidate_id': candidate}).json
     assert preview['approval_supported'] and preview['preview']['rollback']['database_unchanged']
     approval = {'action': 'approve', 'candidate_id': candidate, 'result_digest': preview['result_digest'],

@@ -1,7 +1,9 @@
 """Ticket 06 real module -> pinned uv -> normal all-role apply, fixture only."""
+from docassemble.base.managed_requests import ManagedRequests
 from docassemble.base.managed_python import python_target, python_site_packages
 import importlib.util
 import json
+from response_payload import json_response_payload
 import os
 import shutil
 import sys
@@ -19,7 +21,7 @@ from image_bridge_proof import ROOT, STORE, DESCRIPTOR, database, preparation_co
 
 
 def save(name, value):
-    (ROOT / name).write_text(json.dumps(value, sort_keys=True, indent=2, default=str))
+    (ROOT / name).write_text(json.dumps(json_response_payload(value), sort_keys=True, indent=2, default=str))
 
 
 def seed_build():
@@ -116,7 +118,8 @@ def main():
             return [dict(row) for row in c.execute(text(f'SELECT * FROM {prefix}package_auth ORDER BY id')).mappings()]
 
     def prepare(name, key, operation='add', contribution_id=None, historical=False):
-        identity = publisher.prepare('1', name, key, operation=operation, contribution_id=contribution_id)
+        from request_proof import submit_request
+        request_id, identity = submit_request(publisher, '1', name, key, operation=operation, contribution_id=contribution_id)
         if historical:
             claim = publisher.claim(identity, lease_seconds=300)
             save('seed-inputs.json', claim.inputs)
@@ -125,7 +128,8 @@ def main():
         else:
             assert run(command).strip() == 'ready'
         preview = publisher.status('1', identity)
-        assert preview['approval_supported'], preview
+        preview['request_id'] = request_id
+        assert not ManagedRequests(publisher).status('1', request_id)['approval_supported'], preview
         save(key + '-preview.json', preview)
         digest = preview['preview']['bundle']['digest']
         directory = STORE / digest
@@ -136,22 +140,26 @@ def main():
             shutil.copyfile(directory / filename, evidence / filename)
         return identity, preview
 
-    def approve(candidate, key, apply=True):
+    def apply_request(candidate, key, apply=True):
         identity, preview = candidate
-        response = publisher.approve('1', identity, preview['result_digest'], key)
+        from request_proof import continue_request
+        response = continue_request(publisher, '1', preview['request_id'])
+        assert response['result_digest'] == preview['result_digest']
         save(key + '-publication.json', response)
         if apply:
             assert poller.run_once() == 'reported'
             journal = Journal.load(paths.journal_file)
             assert journal.attempt_result['outcome'] == 'applied-normal', journal.to_dict()
             assert inspect_environment(paths.runtime_venv) == {n: v['version'] for n, v in preview['preview']['bundle']['inventory'].items()}
+            ManagedRequests(publisher).discover()
+            assert ManagedRequests(publisher).status('1', response['request_id'])['state'] == 'applied'
             save(key + '-terminal.json', journal.to_dict())
         return response
 
     first = prepare('sampleproject>=2', 'historical-fixture', historical=True)
     initial = first[1]['preview']['bundle']['inventory']
     assert initial['sampleproject']['version'] == '3.0.0' and initial['boltons']['version'] == '23.0.0'
-    approve(first, 'first')
+    apply_request(first, 'first')
     print('PASS explicit historical fixture: broad original declarations, old selected pins, exact image core, normal all-role frozen apply', flush=True)
     before = state()
     current_grants = grants()
@@ -161,7 +169,7 @@ def main():
     assert selected['boltons'] == initial['boltons']
     assert set(updated[1]['preview']['desired_diff']) == {'sampleproject'}
     assert all(selected[name] == pin for name, pin in baseline['core'].items())
-    approve(updated, 'update')
+    apply_request(updated, 'update')
     assert state()['requirement_contribution'] == before['requirement_contribution']
     assert state()['package_identity'] == before['package_identity'] and grants() == current_grants
     print('PASS targeted Update advances only selected pin, prefers unrelated boltons 23 despite newer releases, unchanged original requirements/grants/core; normal frozen apply', flush=True)
@@ -169,16 +177,20 @@ def main():
     # Actual uv conflict, not a synthetic worker attestation.
     before_conflict = state()
     inventory = inspect_environment(paths.runtime_venv)
-    failed_candidate = publisher.prepare('1', 'sampleproject<2', 'conflict')
+    from request_proof import submit_request
+    failed_request, failed_candidate = submit_request(publisher, '1', 'sampleproject<2', 'conflict')
     assert run(command).strip() == 'failed'
     assert publisher.status('1', failed_candidate)['state'] == 'failed'
+    ManagedRequests(publisher).discover()
+    conflict = ManagedRequests(publisher).status('1', failed_request)
+    assert conflict['state'] == 'failed' and conflict['attempt_id'] is None and conflict['revision_id'] is None
     assert state() == before_conflict and inspect_environment(paths.runtime_venv) == inventory
     print('PASS conflicting requirements fail before approval without desired/runtime/ownership mutation', flush=True)
 
     removed = prepare('PepperCorn', 'remove-explicit', 'remove', 'peppercorn')
     assert removed[1]['preview']['bundle']['inventory'] == selected
     assert removed[1]['preview']['desired_diff'] == {}
-    approve(removed, 'remove-explicit')
+    apply_request(removed, 'remove-explicit')
     assert inspect_environment(paths.runtime_venv)['peppercorn'] == selected['peppercorn']['version']
     assert grants() == current_grants
     assert not next(row for row in state()['requirement_contribution'] if row['id'] == 'peppercorn')['active']
@@ -187,7 +199,7 @@ def main():
     contribution = next(row['id'] for row in state()['requirement_contribution'] if row['origin'] == 'interactive' and row['active'])
     pruned = prepare('sampleproject', 'remove-last', 'remove', contribution)
     assert set(pruned[1]['preview']['desired_diff']) == {'sampleproject', 'peppercorn'}
-    approve(pruned, 'remove-last')
+    apply_request(pruned, 'remove-last')
     inventory = inspect_environment(paths.runtime_venv)
     assert 'sampleproject' not in inventory and 'peppercorn' not in inventory and inventory['boltons'] == '23.0.0'
     assert grants() == current_grants
@@ -195,7 +207,7 @@ def main():
 
     # A real non-root uv failure after publishing an Update preserves new intent.
     failed = prepare('boltons', 'failed-update', 'update')
-    published = approve(failed, 'failed-update', apply=False)
+    published = apply_request(failed, 'failed-update', apply=False)
     intent_before_failure = state()
     from docassemble_executor.installation import sync_frozen
     failed_sync_results = []
@@ -221,6 +233,10 @@ def main():
     assert journal.attempt_result['outcome'] == 'failed-stopped'
     status = publisher.publication_status('1', attempt_id=published['attempt_id'])
     assert status['installation'] == 'failed' and status['desired_revision_id'] == published['revision_id']
+    ManagedRequests(publisher).discover()
+    failed_request_status = ManagedRequests(publisher).status('1', published['request_id'])
+    assert failed_request_status['state'] == 'failed' and failed_request_status['attempt_id'] == published['attempt_id']
+    assert failed_request_status['revision_id'] == published['revision_id']
     after = state()
     for name in ('requirement_contribution', 'package_identity', 'revision'):
         assert after[name] == intent_before_failure[name]

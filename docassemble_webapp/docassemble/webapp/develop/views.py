@@ -4375,61 +4375,12 @@ def download_zip_package():
     return response
 
 
-def managed_playground_zip():
-    """Generate a private artifact; the preview adapter owns errors and intent."""
-    from contextlib import contextmanager
-    from pathlib import Path
-    from docassemble.base.managed_preparation import PreparationError
-
-    @contextmanager
-    def generate():
-        if not current_app.config['ENABLE_PLAYGROUND']:
-            raise PreparationError('Playground is unavailable')
-        if any(request.args.get(field) or request.form.get(field) for field in
-               ('pypi', 'github', 'pypi_also', 'install_also')):
-            raise PreparationError('managed Playground publishing and Git sources unsupported')
-        fix_package_folder()
-        playground_user = get_playground_user()
-        current_project = get_current_project()
-        area = SavedFile(playground_user.id, fix=True, section='playgroundpackages')
-        directory = directory_for(area, current_project)
-        choices = sorted(name[len('docassemble.'):] for name in os.listdir(directory)
-                         if name.startswith('docassemble.') and os.path.isfile(os.path.join(directory, name)))
-        if request.method == 'POST':
-            form = CreatePlaygroundPackageForm(request.form)
-            form.name.choices = [(name, name) for name in choices]
-            if not form.validate():
-                raise PreparationError('Managed Playground form rejected')
-            package = form.name.data
-        else:
-            package = request.args.get('package')
-        if not package or package not in choices or werkzeug.utils.secure_filename(package) != package:
-            raise PreparationError('Playground package unavailable')
-        pkgname = re.sub(r'^docassemble-', '', package)
-        with open(os.path.join(directory, 'docassemble.' + package), encoding='utf-8') as source:
-            info = standardyaml.safe_load(source)
-        for field in ('dependencies', 'interview_files', 'template_files', 'module_files', 'static_files', 'sources_files'):
-            info.setdefault(field, [])
-        info['modtime'] = os.path.getmtime(source.name)
-        author = {'author name and email': name_of_user(playground_user, include_email=True),
-                  'author name': name_of_user(playground_user), 'author email': playground_user.email,
-                  'first name': playground_user.first_name, 'last name': playground_user.last_name,
-                  'id': playground_user.id}
-        fix_ml_files(author['id'], current_project)
-        with make_package_zip(pkgname, info, author, playground_user.timezone or get_default_timezone(),
-                              current_project=current_project, managed=True) as artifact:
-            yield Path(artifact.name), 'docassemble.' + pkgname
-
-    return generate()
-
-
 @develop_bp.route('/createplaygroundpackage', methods=['GET', 'POST'])
 @login_required
 @roles_required(['admin', 'developer'])
 def create_playground_package():
     if managed_installation():
-        from docassemble.webapp.packages.managed import preview_request
-        return preview_request(zip_factory=managed_playground_zip)
+        return ('Managed Playground installs use the separate disposable overlay surface.', 409)
     setup_translation()
     if not current_app.config['ENABLE_PLAYGROUND']:
         return ('File not found', 404)

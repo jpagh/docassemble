@@ -94,13 +94,14 @@ def main(action):
         bootstrap = json.loads((ROOT / 'bootstrap.json').read_text())['publication']['revision_id']
         # Intervening user-package intent changes use the normal fresh solve and
         # publication pipeline around the selected 1.10.14 exact core.
-        candidate = publisher.prepare('1', 'cowsay==6.1', 'intervening')
+        from request_proof import submit_request, continue_request
+        request_id, candidate = submit_request(publisher, '1', 'cowsay==6.1', 'intervening')
         claim = publisher.claim(candidate, lease_seconds=300)
         core.save('upgrade-inputs.json', claim.inputs)
         run(['runuser', '-u', 'da-environment', '--', sys.executable,
              '/repo/uv-experiment/preparation/core_upgrade_image_proof.py', 'build', 'seed'])
         assert publisher.publish_ready(claim, json.loads((STORE / 'upgrade-result.json').read_text()))
-        publisher.approve('1', candidate, publisher.status('1', candidate)['result_digest'], 'intervening')
+        continue_request(publisher, '1', request_id)
         assert poller.run_once() == 'reported'
         assert Journal.load(paths.journal_file).attempt_result['outcome'] == 'applied-normal'
         assert inspect_environment(paths.runtime_venv)['cowsay'] == '6.1'

@@ -23,6 +23,7 @@ from .status import MODE_MAINTENANCE, write_status
 
 if TYPE_CHECKING:
     from .controller import Context
+    from .resumption_capture import BootCaptureSession
 
 
 def published_boot_required(paths: ExecutorPaths, journal: Journal) -> bool:
@@ -235,7 +236,7 @@ class BootObservation(Preparation):
                 snapshot=snapshot, runtime_generation=environment['runtime_generation'] + 1))
 
 
-def reconcile_published_boot(context: Context) -> dict[str, Any]:
+def reconcile_published_boot(context: Context, *, capture_session: BootCaptureSession | None = None) -> dict[str, Any]:
     """Boot reconciles durable work before admission; only core recovery may sync."""
     paths = context.paths
     # Persist detection before DB access, so outages/removal of operator descriptor
@@ -279,7 +280,7 @@ def reconcile_published_boot(context: Context) -> dict[str, Any]:
         }
         write_status(paths, status)
         if os.environ.get('DA_DURABLE_WORK_STORE') and observation.get('reconciliation') != 'legacy-adoption':
-            status = resume_published_boot(context, observer, observation, status)
+            status = resume_published_boot(context, observer, observation, status, capture_session=capture_session)
             if not status.get('normal_ready'):
                 status = resume_recovery_boot(context, observer, observation, status)
         return status
@@ -292,7 +293,7 @@ def reconcile_published_boot(context: Context) -> dict[str, Any]:
             engine.dispose()
 
 
-def resume_published_boot(context: Context, observer: BootObservation, observation: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
+def resume_published_boot(context: Context, observer: BootObservation, observation: dict[str, Any], status: dict[str, Any], *, capture_session: BootCaptureSession | None = None) -> dict[str, Any]:
     """Fresh no-mutation health qualification of a durably completed normal receipt."""
     from pathlib import Path
     from .installation import Installation, InstallationClaim, InstallationPoller
@@ -308,6 +309,7 @@ def resume_published_boot(context: Context, observer: BootObservation, observati
     snapshot = observer.resumable(observation, context.journal, context.applied)
     if snapshot is None:
         return status
+    reconciliation = observation
     try:
         receipt = context.journal.attempt_result
         assert receipt is not None
@@ -348,7 +350,6 @@ def resume_published_boot(context: Context, observer: BootObservation, observati
         _mark_ready(paths)
         if not Admission(paths.state_dir).open(consumers=True, expected_mode="preparing"):
             raise PreparationError('resumption admission superseded')
-        return status
     except Exception:
         Admission(paths.state_dir).close("published boot health failed; recovery/retry remains fenced")
         _remove_ready(paths)
@@ -358,6 +359,14 @@ def resume_published_boot(context: Context, observer: BootObservation, observati
                       detail="published boot health failed; recovery/retry remains fenced")
         write_status(paths, status)
         return status
+    # Outside both health failure and enclosing reconciliation failure boundaries.
+    # Use this invocation's observations/checks, never requalify or reapply.
+    if capture_session is not None:
+        try:
+            capture_session.capture(context, reconciliation, resumed, checks, schema)
+        except Exception:
+            pass
+    return status
 
 
 def resume_recovery_boot(context: Context, observer: BootObservation, observation: dict, status: dict) -> dict:

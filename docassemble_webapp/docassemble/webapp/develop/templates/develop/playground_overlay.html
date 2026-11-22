@@ -1,0 +1,18 @@
+{% extends 'base_templates/base.html' %}
+{% block main %}
+<h1>Playground packages (scratch only)</h1>
+<p>Disabled by default; not production environment state. Dependencies are ignored: install them independently through Package Management. Only pure-Python wheels and static setuptools-generated packages are supported; poetry/hatch/PDM and compiled extensions are refused.</p>
+<p>No automatic restart or hot reload. Direct catalog-backed dispatch and new scratch imports require the owner or admin. Removing a package revokes new imports; existing sys.modules references keep working until restart. Only restart guarantees full unload. Arbitrary in-process Python is not sandboxed (same trust level as upstream Playground).</p>
+{% if error %}<div role="alert"><strong>{{ error.code }}</strong>: {{ error.message }}
+{% if error.installed %}<p>Installed: {{ error.installed.name }} {{ error.installed.version }} ({{ error.installed.source }})</p>
+<p>Separate managed removal: {{ error.resolution.method }} {{ error.resolution.path }} {{ error.resolution.body }}. Requires {{ error.resolution.authority }}; {{ error.resolution.next_step }}. This page never removes managed packages.</p>{% endif %}</div>{% endif %}
+{% if result %}<p>{{ result.package }}: {{ result.status }}. {{ result.import_effect }} {% if result.operator_restart_required %}Already-loaded code requires an operator restart.{% endif %}</p>{% endif %}
+{% if confirmation %}
+<form method="post">{{ form.csrf_token }}<input type="hidden" name="package" value="{{ confirmation }}"><input type="hidden" name="project" value="{{ project }}"><button type="submit">Confirm scratch installation of {{ confirmation }}</button></form>
+{% else %}
+<form method="post" enctype="multipart/form-data">{{ form.csrf_token }}<input type="hidden" name="action" value="upload"><input type="hidden" name="project" value="{{ project }}"><label>Generated ZIP or pure-Python wheel <input type="file" name="uploadfile" required></label><button type="submit">Upload and install scratch package</button></form>
+{% for package in definitions %}<form method="post">{{ form.csrf_token }}<input type="hidden" name="action" value="install"><input type="hidden" name="package" value="{{ package }}"><input type="hidden" name="project" value="{{ project }}"><button type="submit">Install {{ package }} definition</button></form>{% endfor %}
+<h2>Overlay installations</h2>
+{% for package in installed %}<form method="post">{{ form.csrf_token }}<input type="hidden" name="action" value="remove"><input type="hidden" name="package" value="{{ package.name }}"><input type="hidden" name="project" value="{{ project }}">{{ package.name }} (owner {{ package.owner }}) <button type="submit">Remove overlay installation only</button></form>{% endfor %}
+{% endif %}
+{% endblock %}

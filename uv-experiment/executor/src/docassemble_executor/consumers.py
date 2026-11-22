@@ -75,6 +75,9 @@ def _launch(paths: ExecutorPaths, command: list[str], traffic_fd: int,
     with ExitStack() as leases:
         extra_fds: tuple[int, ...] = (traffic_fd,) + (capability.fds if capability else ())
         environment = dict(os.environ, **{ENV: capability.name if capability else ''})
+        for name in ('DA_PLAYGROUND_OVERLAY_ENABLED', 'DA_PLAYGROUND_SITE',
+                     'DA_PLAYGROUND_RUNTIME_VENV', 'DA_PLAYGROUND_EXECUTOR_VENV'):
+            environment.pop(name, None)
         if singleton is not None:
             try:
                 slot = leases.enter_context(singleton.open('r'))

@@ -1,5 +1,6 @@
 """Real replacement images share durable DB/state, never the runtime venv/cache."""
 import json
+from response_payload import json_response_payload
 import copy
 import subprocess
 from pathlib import Path
@@ -62,7 +63,7 @@ def main(action, label):
             'revision_id': state['desired_revision_id'], 'conflict_preserved': 'sampleproject==4.0.0 and sampleproject<4'}))
         return
     if action == 'capture':
-        (ROOT / (label + '.json')).write_text(json.dumps(document, sort_keys=True, indent=2))
+        (ROOT / (label + '.json')).write_text(json.dumps(json_response_payload(document), sort_keys=True, indent=2))
         return
     before = json.loads((ROOT / (label + '.json')).read_text())
     if action == 'restart':
@@ -109,7 +110,7 @@ def main(action, label):
             shutil.copyfile(STORE / bundle['digest'] / filename, directory / filename)
         assert bundle['artifacts']
         assert snapshot['publication']['result']['desired_diff']
-    (ROOT / (action + '-' + label + '.json')).write_text(json.dumps(document, sort_keys=True, indent=2))
+    (ROOT / (action + '-' + label + '.json')).write_text(json.dumps(json_response_payload(document), sort_keys=True, indent=2))
     print('PASS ' + action + ': ' + label + ', pinned uv, immutable system publication, schema policy, all-role health', flush=True)
 
 

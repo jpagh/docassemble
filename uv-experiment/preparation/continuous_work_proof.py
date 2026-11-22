@@ -2,6 +2,7 @@
 import hashlib
 import http.cookiejar
 import json
+from response_payload import json_response_payload
 from pathlib import Path
 import re
 import sys
@@ -23,7 +24,7 @@ ROOT = Path('/tmp/continuous-work-proof')
 
 
 def save(name, value):
-    (ROOT / name).write_text(json.dumps(value, indent=2, sort_keys=True))
+    (ROOT / name).write_text(json.dumps(json_response_payload(value), indent=2, sort_keys=True))
 
 
 def invariants(paths):
@@ -110,32 +111,42 @@ def main():
     code, html = request('/package_preview')
     assert code == 200, html
     csrf = re.search(r'name="csrf_token"[^>]*value="([^"]+)"', html).group(1)
+    before_apply = Path('/var/log/docassemble-uv-invocations.log').read_text()
+    # Stop discovery before acceptance, then actually restart its process. The
+    # queued request/candidate must survive; the replacement discovers the same id.
+    stopped = supervisor_command(paths, ['stop', 'durable-preparation'])
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
     code, payload = request('/package_preview', {'requirement': 'pyfiglet==1.0.4', 'idempotency_key': 'continuous'})
     assert code == 202, payload
-    candidate = json.loads(payload)['id']
-    def preview_ready():
-        code, payload = request('/package_preview?candidate_id=' + candidate)
+    submitted = json.loads(payload)
+    request_id, candidate = submitted['request_id'], submitted['id']
+    assert submitted['state'] == 'queued' and submitted['attempt_id'] is None
+    started = supervisor_command(paths, ['start', 'durable-preparation'])
+    assert started.returncode == 0, started.stdout + started.stderr
+    def publication_ready():
+        code, payload = request('/package_preview?request_id=' + request_id)
         assert code == 200, payload
-        preview = json.loads(payload)
-        assert preview.get('state') != 'failed', preview
-        return preview if preview.get('result_digest') else None
-    preview = wait(preview_ready, 'supervised durable preparation')
-    save('continuous-preview.json', preview)
-    assert preview['approval_supported']
-    print('PASS authenticated preparation is discovered/built/published ready by the non-root supervised continuous poller; no one-shot CLI', flush=True)
+        observed = json.loads(payload)
+        assert observed['state'] not in ('failed', 'pending_approval'), observed
+        assert observed['request_id'] == request_id and observed['candidate_id'] == candidate
+        return observed if observed.get('attempt_id') else None
+    approved = wait(publication_ready, 'restarted supervised one-request continuation')
+    assert approved['state'] in ('applying', 'applied') and approved['result_digest']
+    assert not approved['approval_supported']
+    save('continuous-preview.json', approved)
     old_receipt = json.loads((ROOT / 'old-receipt.json').read_text())
-    before_apply = Path('/var/log/docassemble-uv-invocations.log').read_text()
-    code, payload = request('/package_preview', {'action': 'approve', 'candidate_id': candidate,
-        'result_digest': preview['result_digest'], 'idempotency_key': 'approve-continuous'})
-    assert code == 202, payload
-    approved = json.loads(payload)
-    assert approved['installation'] == 'pending'
+    # A duplicate read/discoverer can never create a second publication/attempt.
+    from docassemble.base.managed_requests import ManagedRequests
+    assert request_id not in ManagedRequests(installation).discover()
+    assert ManagedRequests(installation).claim(request_id) is None
+    print('PASS single browser request survives pre-continuation process restart, preserving request/candidate/digest/exact attempt; no manual approve', flush=True)
     save('continuous-pending.json', approved)
-    assert environment()['active_attempt_id'] == approved['attempt_id']
+    active = environment()['active_attempt_id']
+    assert active in (None, approved['attempt_id'])
     assert installation.report_terminal(old_receipt) == 'replayed'
-    assert environment()['active_attempt_id'] == approved['attempt_id'], 'old receipt released another attempt'
+    assert environment()['active_attempt_id'] in (None, active), 'old receipt released another attempt'
     pending = installation.publication_status('1', attempt_id=approved['attempt_id'])
-    assert pending['installation'] in ('pending', 'in-progress') and pending['desired_revision_id'] == approved['revision_id']
+    assert pending['installation'] in ('pending', 'in-progress', 'verified-running') and pending['desired_revision_id'] == approved['revision_id']
     save('pending-status.json', pending)
     def complete():
         value = environment()
@@ -145,9 +156,15 @@ def main():
     assert_shared(local)
     assert local['verified_running_revision_id'] == approved['revision_id']
     assert (paths.state_dir / 'attempt-history' / (old_receipt['identity']['attempt_id'] + '.json')).is_file()
+    code, payload = request('/package_preview?request_id=' + request_id)
+    terminal = json.loads(payload)
+    assert code == 200 and terminal['state'] == 'applied' and terminal['terminal_outcome'] == 'applied-normal', terminal
+    assert terminal['attempt_id'] == approved['attempt_id'] and terminal['revision_id'] == approved['revision_id']
+    save('continuous-request-terminal.json', terminal)
     save('continuous-normal-status.json', local)
     calls = Path('/var/log/docassemble-uv-invocations.log').read_text()[len(before_apply):]
-    syncs = [line for line in calls.splitlines() if '\tsync ' in line]
+    syncs = [line for line in calls.splitlines() if '\tsync ' in line and
+             '--python ' + str(paths.runtime_venv / 'bin/python') in line]
     assert len(syncs) == 1 and '--frozen' in syncs[0] and '--no-build' in syncs[0]
     assert syncs[0].startswith(str(account.pw_uid) + '\t')
     (ROOT / 'continuous-apply-invocations.log').write_text(calls)

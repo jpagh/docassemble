@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import io
 import json
+from response_payload import json_response_payload
 from pathlib import Path
 import shutil
 import sys
@@ -38,7 +39,7 @@ TRIO = {'docassemble-base', 'docassemble-webapp', 'docassemble-demo'}
 
 
 def save(name, value):
-    (ROOT / name).write_text(json.dumps(value, sort_keys=True, indent=2, default=str))
+    (ROOT / name).write_text(json.dumps(json_response_payload(value), sort_keys=True, indent=2, default=str))
 
 
 def fixture_wheels(paths, version):
@@ -177,14 +178,16 @@ def main(action):
 
     publisher = publisher_at(paths, engine, prefix)
     if action == 'bootstrap':
-        candidate = publisher.prepare('1', 'sampleproject==4.0.0', 'bootstrap')
+        from request_proof import submit_request, continue_request
+        request_id, candidate = submit_request(publisher, '1', 'sampleproject==4.0.0', 'bootstrap')
         claim = publisher.claim(candidate, lease_seconds=300)
         save('upgrade-inputs.json', claim.inputs)
         run(['runuser', '-u', 'da-environment', '--', sys.executable, __file__, 'build', 'seed'])
         result = json.loads((STORE / 'upgrade-result.json').read_text())
         assert publisher.publish_ready(claim, result)
         preview = publisher.status('1', candidate)
-        response = publisher.approve('1', candidate, preview['result_digest'], 'bootstrap-approve')
+        response = continue_request(publisher, '1', request_id)
+        assert response['result_digest'] == preview['result_digest']
         assert poller.run_once() == 'reported'
         journal = Journal.load(paths.journal_file)
         assert journal.attempt_result['outcome'] == 'applied-normal', journal.to_dict()

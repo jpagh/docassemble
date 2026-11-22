@@ -1,8 +1,10 @@
-"""Pinned public HTTPS Git/subdirectory -> SQL approval -> cold frozen apply.
+"""Pinned public HTTPS Git/subdirectory -> one-request SQL publication -> cold frozen apply.
 
 Disposable schema/venvs only. Public-source availability is an external prerequisite.
 """
 from docassemble.base.managed_python import python_target
+from docassemble.base.managed_json import json_response_payload
+from datetime import datetime
 import importlib.util
 import json
 import os
@@ -70,7 +72,8 @@ def main():
             adapter.PackageProjection('proof_'), 'proof_', baseline)
         with tempfile.TemporaryDirectory(prefix='git-install-proof-') as directory:
             root = Path(directory)
-            candidate = service.prepare('2', DECLARATION, 'git')
+            from request_proof import submit_request, continue_request
+            request_id, candidate = submit_request(service, '2', DECLARATION, 'git')
             with engine.connect() as c:
                 assert c.scalar(text('SELECT count(*) FROM proof_package')) == 0
                 assert c.scalar(select(tables['environment_state'].c.desired_revision_id)) == 'baseline'
@@ -86,8 +89,12 @@ def main():
                 'flit-core': {'before': None, 'after': inventory['flit-core']}}
             assert service.publish_ready(claim, result)
             status = service.status('2', candidate)
-            assert status['approval_supported']
-            published = service.approve('2', candidate, status['result_digest'], 'approve')
+            published = continue_request(service, '2', request_id)
+            assert published['result_digest'] == status['result_digest']
+            for field in ('ready_at', 'expires_at'):
+                assert isinstance(published[field], datetime) and published[field] == status[field]
+                assert published[field].utcoffset() is not None
+            assert (published['expires_at'] - published['ready_at']).total_seconds() == 300
             bundle = root / 'bundles' / result['bundle']['digest']
             verify_retained(bundle, result['bundle']['digest'])
             with engine.connect() as c:
@@ -135,13 +142,13 @@ def main():
                 'import flit_core, packaging; print(flit_core.__version__, packaging.__version__)'], text=True).strip()
             assert check == '3.12.0 25.0'
             print(json.dumps({'uv': '0.12.21', 'source': source, 'bundle': result['bundle']['digest'],
-                'prepare_approve': published, 'exact_core': True, 'complete_diffs': True,
+                'request_publication_digest': json_response_payload(published), 'exact_core': True, 'complete_diffs': True,
                 'cold_git_subdirectory_build': True, 'cold_unrelated_sha_preservation': True,
                 'fixed_tag_update': True, 'immutable_commit_build': True, 'metadata_mismatch_rejected': True,
                 'git_removal': True,
-                'cold_post_approval_frozen_apply': True, 'runtime_versions': check,
+                'cold_post_publication_frozen_apply': True, 'runtime_versions': check,
                 'scope': 'disposable-venv-not-live-maintenance'}, sort_keys=True))
-            print('PASS: public HTTPS Git subdirectory -> prepare/approve -> cold pinned frozen apply')
+            print('PASS: public HTTPS Git subdirectory -> one-request -> cold pinned frozen apply')
     finally:
         engine.dispose()
         with admin.begin() as c:

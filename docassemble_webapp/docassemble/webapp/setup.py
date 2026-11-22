@@ -127,6 +127,8 @@ def init_app(app):
     app.config['ENABLE_TRANSLATION'] = daconfig.get('enable translation', True)
     app.config['INVERSE_NAVBAR'] = bool(daconfig.get('inverse navbar', True))
     app.config['AUTO_COLOR_SCHEME'] = bool(daconfig.get('auto color scheme', True))
+    from docassemble.webapp.packages.playground_overlay import enabled
+    app.config['PLAYGROUND_OVERLAY_ENABLED'] = bool(managed_installation() and not RECOVERY_MODE and enabled())
     app.config['ENABLE_PLAYGROUND'] = daconfig.get('enable playground', True)
     app.config['DEVELOPER_CAN_INSTALL'] = daconfig.get('developer can install', True)
     app.config['ENABLE_SHARING_PLAYGROUNDS'] = daconfig.get('enable sharing playgrounds', False)

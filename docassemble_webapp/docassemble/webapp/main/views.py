@@ -334,6 +334,8 @@ def js_bundle_no_query():
 
 @main_bp.route('/packagestatic/<package>/<path:filename>', methods=['GET'])
 def package_static(package, filename):
+    from docassemble.webapp.packages.playground_overlay_runtime import authorize_reference
+    authorize_reference(package)
     try:
         attach = int(request.args.get('attachment', 0))
     except:
@@ -346,7 +348,11 @@ def package_static(package, filename):
         filename = re.sub(r'^\.+', '', filename)
         filename = re.sub(r'\/\.+', '/', filename)
         the_file = package_data_filename(str(package) + ':data/static/' + str(filename))
-    except:
+    except Exception as error:
+        from docassemble.webapp.packages.playground_overlay_runtime import load_error
+        overlay_response = load_error(error)
+        if overlay_response is not None:
+            return overlay_response
         return ('File not found', 404)
     if the_file is None:
         return ('File not found', 404)

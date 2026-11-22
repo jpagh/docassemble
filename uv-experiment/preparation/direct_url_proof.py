@@ -10,10 +10,12 @@ External availability limits are recorded, not guaranteed.
 """
 from docassemble.base.managed_python import python_target
 import base64
+from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import ssl
@@ -74,6 +76,85 @@ def baseline(**overrides):
              'runtime': {'kind': 'normal', 'inventory': {}}}
     value.update(overrides)
     return value
+
+
+@contextmanager
+def standalone_artifact_store(store):
+    """Pin this standalone worker's store without borrowing the image's store.
+
+    Publication retains its exact configured-root check. This proof builds in a
+    disposable store, not the installed worker's store; restore the inherited
+    configuration on both success and failure.
+    """
+    key = 'DA_EXECUTOR_ARTIFACT_ROOT'
+    previous = os.environ.get(key)
+    os.environ[key] = str(store)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
+def tracked_direct_changes(builder, store, declaration, state, first_bytes, second_bytes):
+    """Separate SQL integration scope: actual tracked add/update continuation."""
+    from sqlalchemy import create_engine, select, text
+    import uuid
+    from docassemble.base.managed_publication import Publication
+    from request_proof import submit_request, continue_request
+    # Qualification provides this explicit disposable source-proof DSN; never
+    # infer it from the installation's production database configuration.
+    url = os.environ['DA_PREPARATION_TEST_URL']
+    schema = 'direct_request_' + uuid.uuid4().hex
+    engine = create_engine(url)
+    assert engine.dialect.name == 'postgresql'
+    with engine.begin() as connection:
+        connection.execute(text('CREATE SCHEMA ' + schema))
+    engine.dispose()
+    engine = create_engine(url, connect_args={'options': '-csearch_path=' + schema})
+    service = Publication(engine, lambda *_: True,
+        lambda connection, actor, candidate: {'owner_id': actor, 'legacy_package_id': 1})
+    tables = service.tables
+    tables['environment_state'].metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(tables['revision'].insert().values(id='baseline', snapshot=baseline()))
+        connection.execute(tables['environment_state'].insert().values(id=1, managed=True,
+            desired_revision_id='baseline', publication_generation=1, input_generation=1,
+            target_generation=1, runtime_generation=1, snapshot=baseline()))
+    evidence = []
+    try:
+        with standalone_artifact_store(store):
+            for operation, requirement, material in (('add', declaration, first_bytes),
+                                                     ('update', 'zipexample', second_bytes)):
+                state.update(status=200, bytes=material, authorization=None)
+                request_id, candidate = submit_request(service, 'fixture', requirement, operation, operation=operation)
+                claim = service.claim(candidate, lease_seconds=300)
+                assert claim is not None and claim.candidate_id == candidate
+                result = builder.build(claim.inputs)
+                for source in result['direct_sources'].values():
+                    service.register_material(claim, str(uuid.uuid4()), str(store / source['digest']))
+                assert service.publish_ready(claim, result)
+                published = continue_request(service, 'fixture', request_id)
+                assert published['candidate_id'] == candidate
+                assert published['preview']['direct_sources']['zipexample']['digest'] == hashlib.sha256(material).hexdigest()
+                projection = {key: published[key] for key in ('request_id', 'candidate_id', 'result_digest', 'revision_id', 'attempt_id')}
+                assert all(isinstance(value, str) for value in projection.values())
+                evidence.append(projection)  # Allowlisted strings, not a service dict; no datetime adapter needed.
+                # This is stopped/protocol scope, not qualified applied-normal evidence.
+                with engine.begin() as connection:
+                    connection.execute(tables['environment_state'].update().values(active_attempt_id=None))
+                    snapshot = connection.scalar(select(tables['environment_state'].c.snapshot))
+                    assert snapshot['publication']['approver_id'] == 'fixture'
+                    assert snapshot['publication']['result_digest'] == published['result_digest']
+        return evidence
+    finally:
+        with engine.begin() as connection:
+            assert connection.scalar(text('SELECT current_schema()')) == schema
+            assert engine.url.render_as_string(hide_password=False) == os.environ['DA_PREPARATION_TEST_URL']
+            connection.execute(text('DROP SCHEMA ' + schema + ' CASCADE'))
+        engine.dispose()
 
 
 def main(archive=False):
@@ -178,6 +259,8 @@ def main(archive=False):
                 raise AssertionError('unavailable upstream was substituted')
             print('PASS expired/unavailable direct URL reported, never substituted', flush=True)
 
+            tracked = tracked_direct_changes(builder, store, requirement.declaration, state, first_bytes, second_bytes)
+
             # Supplied credentials are used but never retained in the bundle.
             state.update(status=200, bytes=first_bytes, authenticated_requests=0,
                          authorization='Basic ' + base64.b64encode(('user:' + TOKEN).encode()).decode())
@@ -211,10 +294,11 @@ def main(archive=False):
         print(json.dumps({'uv': '0.12.21', 'formats': ['zip-sdist' if archive else 'wheel'], 'recorded_hash': True,
               'frozen_reuse_without_refetch': True, 'changed_bytes_rejected': True,
               'explicit_update_new_revision': True, 'unavailable_reported': True,
+              'tracked_request_publications': tracked, 'builder_only_source_checks': True,
               'credential_used_not_retained': True,
               'external_availability_limits': 'upstream bytes are recorded at prepare time; '
               'a later unrelated solve never revalidates the upstream'}, sort_keys=True))
-        print('PASS direct URL wheel install, content mutation, expiry, approved replacement and frozen verification')
+        print('PASS direct URL wheel install, content mutation, expiry, one-request add/update publication and frozen verification')
 
 
 if __name__ == '__main__':

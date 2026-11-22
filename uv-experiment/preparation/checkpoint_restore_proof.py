@@ -117,7 +117,11 @@ def main(action):
         publication = publisher.approve('1', candidate, preview['result_digest'], 'pending-checkpoint-approve')
         unpublished = publisher.prepare('1', 'Unpublished==1', 'copied-unpublished-worker')
         late = publisher.claim(unpublished)
-        expected.update(pending=publication, unpublished=unpublished, late_fence=late.fence)
+        # Separate copied routine command; it must never execute after rewind.
+        from request_proof import submit_request
+        routine_request, routine_candidate = submit_request(publisher, '1', 'CopiedRoutine==1', 'copied-routine')
+        expected.update(pending=publication, unpublished=unpublished, late_fence=late.fence,
+                        routine_request=routine_request, routine_candidate=routine_candidate)
         measurements = {'before_maintenance': disk_usage(paths)}
         maintenance_started = time.monotonic()
         expected['maintenance_started_monotonic'] = maintenance_started
@@ -328,6 +332,10 @@ def main(action):
             assert env['active_attempt_id'] is None
             candidate = connection.execute(select(installation.tables['candidate']).where(installation.tables['candidate'].c.id == expected['unpublished'])).mappings().one()
             assert candidate['state'] == 'cancelled' and candidate['fence'] > expected['late_fence']
+            requests = installation.tables['change_request']
+            routine = connection.execute(select(requests).where(requests.c.id == expected['routine_request'])).mappings().one()
+            assert routine['state'] == 'failed' and routine['failure']['error'] == 'restored request fenced'
+            assert routine['attempt_id'] is None and routine['revision_id'] is None and routine['fence'] > 0
             assert connection.scalar(text('SELECT value FROM checkpoint_progress')) == 'captured interview progress'
             assert not connection.scalar(text("SELECT to_regclass('post_checkpoint_progress')"))
             assert not connection.scalar(text('SELECT EXISTS (SELECT 1 FROM user_roles WHERE role_id=999999)'))

@@ -43,3 +43,12 @@ def test_final_qualification_counts_only_audited_uv_verbs(qualification):
 
 def test_final_qualification_protects_host_services_and_shared_test_infrastructure(qualification):
     assert set(qualification.PROTECTED) == {'caddy', 'vaultwarden', 'ja', 'int', 'backup', 'da-postgres', 'da-redis'}
+
+
+def test_playground_phase_keeps_thirty_phase_gate_but_not_builder_export(qualification):
+    assert len(qualification.PHASES) == 30
+    assert 'playground_install' not in qualification.SOURCES
+    source = (Path(__file__).resolve().parents[2] / 'run-qualification.py').read_text()
+    assert "elif phase == 'playground_install':" in source
+    assert "uv-experiment/run-playground-install-proof.py" in source
+    assert not qualification.complete([{'phase': 'playground_install', 'exit': 0}])

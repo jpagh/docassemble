@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 import pytest
-from flask import Flask
+from flask import Flask, request, jsonify
 from flask_login import LoginManager, UserMixin, login_user
 from sqlalchemy import select, text, update
 
@@ -51,9 +51,32 @@ def http(protocol, monkeypatch):  # noqa: F811 -- pytest fixture injection
     def login(identity):
         login_user(User(identity))
         return 'ok'
-    app.add_url_rule('/preview', view_func=adapter.preview_request, methods=['GET', 'POST'])
+    @app.route('/preview', methods=['GET', 'POST'])
+    def internal_preview():
+        # Bare Preparation remains a preparation-only internal protocol. Public
+        # routine dispatch is separately tested below and must refuse here.
+        body = request.get_json(silent=True) or {}
+        if request.method == 'POST' and body.get('action', 'prepare') == 'prepare':
+            from flask_login import current_user
+            try:
+                if not current_user.is_authenticated:
+                    return jsonify(error='forbidden'), 403
+                if not adapter.managed_installation():
+                    return ('File not found', 404)
+                if body.get('operation', 'add') != 'add':
+                    return adapter.preview_request()
+                candidate = service.prepare(str(current_user.id), body.get('requirement'),
+                    body.get('idempotency_key'), restart=body.get('restart', True))
+                return jsonify(service.status(str(current_user.id), candidate)), 202
+            except PreparationError as error:
+                return jsonify(error=str(error)), 403 if str(error) == 'forbidden' else 409
+        return adapter.preview_request()
+    app.add_url_rule('/public-preview', view_func=adapter.preview_request, methods=['GET', 'POST'])
     monkeypatch.setattr(adapter, 'preview_service', lambda api=False: service)
     monkeypatch.setenv('DA_UV_MANAGED', 'true')
+    import types
+    monkeypatch.setitem(sys.modules, 'docassemble.webapp.packages.managed_requests',
+                        types.SimpleNamespace(capture_origin=lambda api=False: {'mode': 'browser'}))
     client = app.test_client()
     client.get('/login/1')
     yield client, service, policy, key
@@ -287,3 +310,10 @@ def test_upgrade_prepare_is_admin_only_and_previews_without_mutation(http):
     with service.engine.begin() as connection:
         assert connection.scalar(select(service.tables['environment_state'].c.desired_revision_id)) == desired
         assert connection.execute(select(service.tables['installation_attempt'])).first() is None
+
+
+def test_public_routine_requires_qualified_publication(http):
+    client, service, *_ = http
+    reply = client.post('/public-preview', json={'requirement': 'Example', 'idempotency_key': 'public'})
+    assert reply.status_code == 409
+    assert reply.json['error'] == 'approval unsupported until publication and executor qualification'

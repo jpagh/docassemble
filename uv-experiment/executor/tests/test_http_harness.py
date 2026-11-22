@@ -66,3 +66,19 @@ def test_runtime_layout_comes_from_protected_container_executor_not_host(tmp_pat
     assert 'ExecutorPaths' in calls[0][1][2] and 'python_site_packages' in calls[0][1][2]
     assert len(calls) == 1 and not docker.owned_containers
     assert json.loads((tmp_path / 'runtime-layout.json').read_text()) == payload
+
+
+def test_playground_overlay_exact_opt_in_ingress_union_recovery_unchanged(monkeypatch):
+    from docassemble.base.managed_qualification import bridge_http_path
+    paths = ('/playgroundpackages', '/api/playground_overlay', '/createplaygroundpackage',
+             '/api/playground_install', '/playground', '/playgroundmodules', '/restart',
+             '/health_check', '/api/package', '/interview', '/packagestatic/docassemble.Example/a.txt')
+    monkeypatch.delenv('DA_PLAYGROUND_OVERLAY_ENABLED', raising=False)
+    before = {path for path in paths if bridge_http_path(path)}
+    recovery = {path for path in paths if bridge_http_path(path, recovery=True)}
+    monkeypatch.setenv('DA_PLAYGROUND_OVERLAY_ENABLED', 'true')
+    after = {path for path in paths if bridge_http_path(path)}
+    assert after - before == {'/playgroundpackages', '/api/playground_overlay'}
+    assert {path for path in paths if bridge_http_path(path, recovery=True)} == recovery
+    assert '/createplaygroundpackage' in before
+    assert not {'/api/playground_install', '/playground', '/playgroundmodules', '/restart'} & after

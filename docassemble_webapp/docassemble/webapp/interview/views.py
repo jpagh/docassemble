@@ -558,6 +558,9 @@ def index(action_argument=None, refer=None):
             logmessage("Redirecting to dispatch page because no YAML filename provided.")
             return redirect(url_for('admin.interview_start'))
         yaml_filename = final_default_yaml_filename
+    # Includes source loads before assembly (and decoded state/default sources).
+    from docassemble.webapp.packages.playground_overlay_runtime import authorize_reference
+    authorize_reference(yaml_filename)
     action = None
     use_lock = True
     if '_action' in request.form and 'in error' not in session:

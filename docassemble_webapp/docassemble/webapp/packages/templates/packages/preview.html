@@ -1,8 +1,8 @@
 <!doctype html>
-<title>Registry preparation preview</title>
-<h1>Registry preparation preview</h1>
-<p>Public PyPI only. Preparation changes neither desired intent nor the running environment.
-{% if image_bridge %}Experimental image bridge: approval requests installation, not success.
+<title>Managed package changes</title>
+<h1>Managed package changes</h1>
+<p>Supported package changes build and lock first, then apply in one request. Core and configuration changes retain explicit review.
+{% if image_bridge %}Experimental image bridge: routine requests apply automatically after fresh authority checks. Publication requests installation, not success.
 Only normally verified running status indicates application. Uncertain retry remains unsupported.
 {% else %}Approval, retry and installation are not supported.{% endif %}</p>
 <form id="prepare">
@@ -12,7 +12,7 @@ Only normally verified running status indicates application. Uncertain retry rem
   <label><input type="checkbox" name="assign_owner" value="true"> Explicitly assign this existing ownerless managed package to me (shown in preview)</label>
   {% endif %}
   <label><input type="checkbox" name="pre_change_checkpoint" value="true"> Capture a full local pre-change checkpoint (adds capture/verification time in maintenance; retained until operator pruning)</label>
-  <button>Prepare preview</button>
+  <button>Apply package change</button>
 </form>
 <button id="refresh" disabled>Refresh status</button>
 <button id="cancel" disabled>Cancel preparation</button>
@@ -57,7 +57,7 @@ Unknown advanced schemas are unproven; readiness checks cannot prove full data c
 <script>
 const form = document.getElementById('prepare');
 const statusBox = document.getElementById('status');
-let candidate, resultDigest, revision, approvalKey;
+let candidate, resultDigest, revision, approvalKey, requestId, statusUrl, pollTimer;
 async function show(response) {
   const data = await response.json();
   statusBox.textContent = JSON.stringify(data, null, 2);
@@ -66,9 +66,18 @@ async function show(response) {
     revision = undefined;
     approvalKey = crypto.randomUUID();
   }
+  if (data.request_id) {
+    requestId = data.request_id;
+    statusUrl = data.status_url;
+    sessionStorage.setItem('managed-change-status', statusUrl);
+  }
+  clearTimeout(pollTimer);
+  if (data.request_id && !data.terminal) pollTimer = setTimeout(async () => {
+    await show(await fetch(statusUrl));
+  }, 2000);
   if (data.revision_id) revision = data.revision_id;
   resultDigest = data.result_digest;
-  document.getElementById('refresh').disabled = !candidate && !revision;
+  document.getElementById('refresh').disabled = !requestId && !candidate && !revision;
   document.getElementById('cancel').disabled = !candidate || !!revision;
   if (document.getElementById('approve')) document.getElementById('approve').disabled = !data.approval_supported;
   if (document.getElementById('retry')) document.getElementById('retry').disabled = !data.retry_supported;
@@ -80,7 +89,7 @@ form.onsubmit = async (event) => {
   await show(await fetch(location.pathname, {method: 'POST', body}));
 };
 document.getElementById('refresh').onclick = async () => {
-  await show(await fetch(location.pathname + (revision ? '?revision_id=' + encodeURIComponent(revision) : '?candidate_id=' + encodeURIComponent(candidate))));
+  await show(await fetch(statusUrl || location.pathname + (revision ? '?revision_id=' + encodeURIComponent(revision) : '?candidate_id=' + encodeURIComponent(candidate))));
 };
 document.getElementById('cancel').onclick = async () => {
   const body = new FormData(form);
@@ -100,6 +109,10 @@ for (const action of ['approve', 'retry']) {
     body.set('idempotency_key', action === 'approve' ? approvalKey : crypto.randomUUID());
     await show(await fetch(location.pathname, {method: 'POST', body}));
   };
+}
+const savedStatus = sessionStorage.getItem('managed-change-status');
+if (savedStatus && savedStatus.startsWith('/package_preview?request_id=')) {
+  fetch(savedStatus).then(show);
 }
 const upgrade = document.getElementById('upgrade');
 if (upgrade) upgrade.onsubmit = async (event) => {

@@ -107,6 +107,9 @@
                     {%- if config['ALLOW_LOG_VIEWING'] %}
                   <a class="dropdown-item" href="{{ url_for('logs.logs') }}">{{ word('Logs') }}</a>
                     {%- endif %}
+                    {%- if config.get('PLAYGROUND_OVERLAY_ENABLED', False) %}
+                  <a class="dropdown-item" href="{{ url_for('playground_overlay.packages') }}">{{ word('Playground packages (scratch)') }}</a>
+                    {%- endif %}
                     {%- if config['ENABLE_PLAYGROUND'] %}
                   <a class="dropdown-item" href="{{ url_for('develop.playground_page') }}">{{ word('Playground') }}</a>
                   <a class="dropdown-item" href="{{ url_for('develop.utilities') }}">{{ word('Utilities') }}</a>

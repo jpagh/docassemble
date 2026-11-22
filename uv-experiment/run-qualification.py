@@ -18,11 +18,11 @@ from proof_resources import cleanup, refuse_existing, resources
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = '/usr/share/docassemble/executor-venv/bin/python'
 SCENARIOS = ('proof', 'boot', 'maintenance', 'consumers', 'workers', 'service_sessions', 'helpers_mail', 'bypasses', 'full_maintenance')
-SOURCES = ('config_publication', 'zip_install', 'playground_install', 'git_install', 'private_git',
+SOURCES = ('config_publication', 'zip_install', 'git_install', 'private_git',
            'private_index_credentials', 'direct_url')
 RUNNERS = ('core-upgrade', 'historical-rollback', 'legacy-adoption', 'managed-backup', 'cold-restore',
            'image-migration', 'cache', 'checkpoint', 'cloud-checkpoint')
-PHASES = (*SCENARIOS, 'browser-api', 'registry', *SOURCES, *RUNNERS,
+PHASES = (*SCENARIOS, 'browser-api', 'registry', *SOURCES, 'playground_install', *RUNNERS,
           'restore-local', 'restore-s3', 'restore-azure')
 PROTECTED = ('caddy', 'vaultwarden', 'ja', 'int', 'backup', 'da-postgres', 'da-redis')
 SOURCE_DATABASE = 'da-24-source-postgres'
@@ -146,6 +146,8 @@ class Run:
             (directory / 'driver.log').write_text(result.stdout + result.stderr)
             self.command(['docker', 'cp', name + ':/tmp/qualification-inventories.json',
                           str(directory / 'inventories.json')])
+            self.command(['docker', 'cp', name + ':/tmp/qualification-requests.json',
+                          str(directory / 'requests.json')])
             after = self.command(['docker', 'exec', name, 'cat', '/var/log/docassemble-uv-invocations.log']).stdout
             (directory / 'uv-invocations.log').write_text(after[len(before):])
             write(directory / 'uv-counts.json', uv_counts(after[len(before):]))
@@ -176,6 +178,8 @@ class Run:
                 if phase in SCENARIOS:
                     argv = [sys.executable, 'uv-experiment/scenarios/' + phase + '.py', '--image', self.image,
                             '--evidence' if phase == 'proof' else '--evidence-dir', str(directory)]
+                elif phase == 'playground_install':
+                    argv = [sys.executable, 'uv-experiment/run-playground-install-proof.py']
                 elif phase in ('browser-api', 'registry'):
                     env.update(PROOF_CONTAINER_NAME='da-24-' + phase, PROOF_FLOW_ACTION='pending' if phase == 'browser-api' else 'registry')
                     argv = [sys.executable, 'uv-experiment/run-image-bridge-proof.py']
@@ -210,6 +214,7 @@ class Run:
         self.results.append(row)
         write(self.evidence / 'results.json', self.results)
         print(('PASS ' if row['exit'] == 0 else 'FAIL ') + phase, flush=True)
+        return row
 
 
 def main(argv=None) -> int:
@@ -218,6 +223,8 @@ def main(argv=None) -> int:
     parser.add_argument('--evidence', type=Path, default=ROOT / 'uv-experiment/24/evidence' /
                         datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
     parser.add_argument('--only', nargs='+', choices=PHASES, help='diagnostic subset; never reports complete qualification')
+    parser.add_argument('--fail-fast', action='store_true',
+                        help='diagnostic: stop at the first non-zero phase; never reports complete qualification')
     args = parser.parse_args(argv)
     if args.evidence.exists():
         parser.error('evidence destination must be new (preserve failed runs)')
@@ -240,12 +247,15 @@ def main(argv=None) -> int:
     (run.evidence / 'docker-version.txt').write_text(run.command(['docker', 'version']).stdout)
     try:
         for phase in args.only or PHASES:
-            run.phase(phase)
+            row = run.phase(phase)
+            if args.fail_fast and row['exit'] != 0:
+                print('STOP fail-fast: ' + phase + ' (exit ' + str(row['exit']) + ')', flush=True)
+                break
     finally:
         after = run.inventory()
         unchanged = before == after and source_hashes() == sources
         write(run.evidence / 'summary.json', {
-            'container_gates_passed': complete(run.results) and unchanged and not args.only,
+            'container_gates_passed': complete(run.results) and unchanged and not args.only and not args.fail_fast,
             'results': run.results, 'protected_before': before, 'protected_after': after,
             'sources_and_protected_services_unchanged': unchanged,
             'missing_phases': sorted(set(PHASES) - {r['phase'] for r in run.results}),
@@ -253,7 +263,7 @@ def main(argv=None) -> int:
                 'Core releases 1.10.14/15/16 are synthetic repacked image wheels.',
                 'Package locks do not certify arbitrary data compatibility or upstream availability.',
                 'Native/PostgreSQL/act/lint gates must ALSO pass; this report is not acceptance.']})
-    return 0 if complete(run.results) and unchanged and not args.only else 1
+    return 0 if complete(run.results) and unchanged and not args.only and not args.fail_fast else 1
 
 
 if __name__ == '__main__':

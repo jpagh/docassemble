@@ -93,6 +93,11 @@ def protocol(monkeypatch, request):
                 # apply the same migration to the fixture's actual empty schema.
                 probe.rollback()
                 binding_migration.upgrade()
+                request_spec = importlib.util.spec_from_file_location('request_migration',
+                    SOURCE / 'docassemble_webapp/docassemble/webapp/alembic/versions/027000000001_managed_change_requests.py')
+                request_migration = importlib.util.module_from_spec(request_spec)
+                request_spec.loader.exec_module(request_migration)
+                request_migration.upgrade()
         else:
             # Fresh create_tables.py stamps head, then creates ORM metadata.
             # Select the additive tables to avoid unrelated legacy FK targets.
@@ -123,6 +128,11 @@ def protocol(monkeypatch, request):
     yield module
     with engine.begin() as connection:
         with Operations.context(MigrationContext.configure(connection)):
+            # Destructive teardown is permitted only inside the explicitly isolated fixture schema.
+            assert connection.scalar(text('SELECT current_schema()')) == 'preparation_test'
+            assert engine.url.render_as_string(hide_password=False) == os.environ['DA_PREPARATION_TEST_URL']
+            connection.execute(text('DROP TABLE test_managed_change_request'))
+            connection.execute(text('DROP FUNCTION test_managed_request_immutable()'))
             connection.execute(text('DROP TABLE test_managed_account_cleanup'))
             connection.execute(text('DROP TABLE test_managed_retry_result'))
             connection.execute(text('DROP TABLE test_managed_publication_result'))
@@ -283,7 +293,8 @@ def test_initialization_guards_present_and_revision_immutable(protocol):
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = 'preparation_test' AND NOT t.tgisinternal''')).all()
     assert set(triggers) == {('test_managed_candidate', 'managed_ready_immutable'),
-                             ('test_managed_revision', 'managed_revision_immutable')}
+                             ('test_managed_revision', 'managed_revision_immutable'),
+                             ('test_managed_change_request', 'managed_request_immutable')}
     revision = protocol.tables['revision']
     for statement in (revision.update().values(snapshot={}), revision.delete()):
         with pytest.raises(DBAPIError, match='revision is immutable'):

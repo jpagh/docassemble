@@ -1,6 +1,7 @@
 """Disposable all-role 05c2 proof. Explicit fixture provisioning, never adoption."""
 import http.cookiejar
 import json
+from response_payload import json_response_payload
 import os
 from pathlib import Path
 import pwd
@@ -40,7 +41,7 @@ def database():
 
 
 def save(name, value):
-    (ROOT / name).write_text(json.dumps(value, sort_keys=True, indent=2))
+    (ROOT / name).write_text(json.dumps(json_response_payload(value), sort_keys=True, indent=2))
 
 
 def run(command, **kwargs):
@@ -168,7 +169,7 @@ def main():
     assert len(read_key) == len(constrained_key) == 32
     print('PASS real session login + CSRF and real API credential/permission verification; unauthorized API rejected', flush=True)
 
-    # API compatibility ingress is prepare-only: no committed intent or uv work.
+    # API compatibility ingress writes a tracked request; cancellation pauses before dispatch.
     def intent_snapshot():
         with engine.connect() as connection:
             return {name: [dict(row) for row in connection.execute(select(service.tables[name])).mappings()]
@@ -195,7 +196,7 @@ def main():
             ('/api/package_preview', {'action': 'retry'}, 'POST')):
         error = rejected(path, dict(body, restart=False, idempotency_key='api-no-restart'),
                          'restart-required', method=method)
-        assert 'separate explicit approval' in error['error']
+        assert 'one request' in error['error'] and 'explicit approval' in error['error']
     with engine.connect() as connection:
         assert len(list(connection.execute(select(service.tables['candidate'].c.id)))) == candidate_count
     shim_body = {'pip': 'sampleproject==4.0.0', 'idempotency_key': 'api-shim'}
@@ -218,24 +219,28 @@ def main():
     rejected('/api/package_update_status?candidate_id=invalid-secret-token', None, 'rejected')
     rejected('/api/package_update_status?task_id=old-task', None, 'rejected')
     code, payload = request('/api/package_preview', {'action': 'cancel', 'candidate_id': shim['candidate_id']}, key=key)
-    assert code == 200 and json.loads(payload)['state'] == 'cancelled'
+    assert code == 200 and json.loads(payload)['state'] == 'failed' and json.loads(payload)['candidate_state'] == 'cancelled'
     assert intent_snapshot() == unchanged
     assert Path('/var/log/docassemble-uv-invocations.log').read_text() == uv_before_api
-    save('api-prepare-only.json', {'candidate_id': shim['candidate_id'], 'intent_unchanged': True,
+    save('api-request-before-dispatch.json', {'request_id': shim['request_id'], 'candidate_id': shim['candidate_id'], 'intent_unchanged': True,
          'uv_unchanged': True, 'restart_required': True, 'idempotent': True, 'read_scope_enforced': True,
          'ip_constraint_enforced': True, 'errors_redacted': True})
-    print('PASS legacy API prepare-only shim; restart-required/no candidate, idempotency/conflict, read-only token/IP constraints, redaction and old-task isolation; no intent or uv mutation', flush=True)
+    print('PASS legacy API tracked-request shim before dispatch; restart-required/no candidate, idempotency/conflict, read-only token/IP constraints, redaction and old-task isolation; no intent or uv mutation', flush=True)
 
-    def prepare(requirement, identity):
-        code, payload = request('/package_preview', {'requirement': requirement, 'idempotency_key': identity})
+    def prepare(requirement, identity, api=False):
+        path = '/api/package' if api else '/package_preview'
+        body = {'pip' if api else 'requirement': requirement, 'idempotency_key': identity}
+        code, payload = request(path, body, key=key if api else None)
         assert code == 202, payload
-        candidate = json.loads(payload)['id']
+        submitted = json.loads(payload)
+        request_id, candidate = submitted['request_id'], submitted['id']
+        assert submitted['state'] == 'queued' and submitted['attempt_id'] is None
         command = preparation_command()
         os.environ['DA_PREPARATION_DATABASE_URL'] = engine.url.render_as_string(hide_password=False)
         assert run(command).strip() == 'ready'
         code, payload = request('/package_preview?candidate_id=' + candidate)
         preview = json.loads(payload)
-        assert code == 200 and preview['approval_supported'], preview
+        assert code == 200 and preview['request_id'] == request_id and preview['result_digest'] and not preview['approval_supported'], preview
         save(identity + '-preview.json', preview)
         return candidate, preview
 
@@ -260,20 +265,20 @@ def main():
             shutil.copyfile(wheel, proof_bundle / 'candidate-wheels' / wheel.name)
     shutil.copyfile(paths.runtime_bundle('r1') / 'uv.lock', ROOT / 'image-runtime-uv.lock')
     before = Path('/var/log/docassemble-uv-invocations.log').read_text()
-    code, payload = request('/api/package_preview', {'action': 'approve', 'candidate_id': candidate,
-        'result_digest': preview['result_digest'], 'idempotency_key': 'approve'}, key=key)
-    assert code == 202, payload
+    run(['da-executor', 'run-consumer', '--', str(paths.runtime_venv / 'bin/python'), '-m',
+         'docassemble.webapp.packages.managed_requests', '--once', '--request-id', preview['request_id']])
+    code, payload = request('/package_preview?request_id=' + preview['request_id'])
+    assert code == 200, payload
     approved = json.loads(payload)
-    assert approved['installation'] == 'pending'
-    code, payload = request('/api/package_preview', {'action': 'approve', 'candidate_id': candidate,
-        'result_digest': preview['result_digest'], 'idempotency_key': 'approve'}, key=key)
+    assert approved['state'] == 'applying' and approved['installation'] == 'pending'
+    assert approved['request_id'] == preview['request_id'] and approved['result_digest'] == preview['result_digest']
+    code, payload = request('/package_preview', {'requirement': 'sampleproject==4.0.0', 'idempotency_key': 'first'})
     assert code == 202 and json.loads(payload) == approved
-    rejected('/api/package_preview', {'action': 'approve', 'candidate_id': candidate,
-        'result_digest': preview['result_digest'], 'idempotency_key': 'approve'},
-        'forbidden', credential=read_key)
+    rejected('/api/package', {'pip': 'sampleproject==4.0.0', 'idempotency_key': 'read-submit'},
+             'forbidden', credential=read_key)
     save('published-pending.json', approved)
     assert Path('/var/log/docassemble-uv-invocations.log').read_text() == before
-    print('PASS authenticated browser preview -> API approve -> atomic publication/pending (no installation success)', flush=True)
+    print('PASS authenticated browser single request -> admitted continuation -> atomic publication/pending (no installation success)', flush=True)
     if sys.argv[-1] == 'pending':
         # Separate 05c3 boot boundary, not a shortened all-role application proof.
         return
@@ -358,10 +363,11 @@ def main():
     if sys.argv[-1] == 'normal':
         return  # 05c4 cold resumption fixture; default full-flow corruption remains unchanged.
 
-    candidate, preview = prepare('pyfiglet==1.0.4', 'second')
-    code, payload = request('/api/package_preview', {'action': 'approve', 'candidate_id': candidate,
-        'result_digest': preview['result_digest'], 'idempotency_key': 'approve-second'}, key=key)
-    assert code == 202, payload
+    candidate, preview = prepare('pyfiglet==1.0.4', 'second', api=True)
+    run(['da-executor', 'run-consumer', '--', str(paths.runtime_venv / 'bin/python'), '-m',
+         'docassemble.webapp.packages.managed_requests', '--once', '--request-id', preview['request_id']])
+    code, payload = request('/api/package_update_status?request_id=' + preview['request_id'], key=key)
+    assert code == 200, payload
     failed = json.loads(payload)
     directory = STORE / preview['preview']['bundle']['digest']
     if sys.argv[-1] == 'recovery':

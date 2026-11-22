@@ -258,3 +258,17 @@ def test_checkpoint_foreign_rehashed_lock_is_material_refusal_before_runtime_or_
     assert observed[0].output_tail == 'retained project and lock Python target mismatch'
     # Checkpoint creates outer scratch before this call; do not claim otherwise.
     assert not list(tmp_path.glob('checkpoint-preflight-*'))
+
+
+def test_checkpoint_object_copy_tree_excludes_external_overlay(tmp_path):
+    ordinary = tmp_path / 'root/files'
+    ordinary.mkdir(parents=True)
+    (ordinary / 'source').write_text('ordinary source')
+    overlay = tmp_path / 'playground-site'
+    overlay.mkdir()
+    (overlay / 'active.json').write_text('scratch installation')
+    copied = ObjectCopy(tmp_path / 'checkpoint')
+    copied.tree(ordinary, 'files')
+    assert set(copied.files) == {'files/source'}
+    assert not any('playground-site' in row['source'] for row in copied.files.values())
+    assert (overlay / 'active.json').read_text() == 'scratch installation'

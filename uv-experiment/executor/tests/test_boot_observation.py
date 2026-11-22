@@ -1,5 +1,6 @@
 """Bounded published boot routing, durable detection and status projection."""
 from dataclasses import replace
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -91,3 +92,49 @@ def test_installation_host_identity_is_stable_and_invalid_identity_rejects(tmp_p
     (tmp_path / 'installation-host.json').write_text('{"id": "bad"}')
     with pytest.raises(ValueError):
         installation_host_id(paths)
+
+
+def test_configured_published_boot_without_durable_store_finishes_in_fenced_maintenance(tmp_path, monkeypatch):
+    """The old Playground topology finishes boot; it is not a pre-boot wait."""
+    from contextlib import nullcontext
+    from docassemble_executor import controller, boot_observation
+    from docassemble_executor.health import Check
+
+    paths = replace(paths_at(tmp_path), run_dir=tmp_path / 'run')
+    descriptor = tmp_path / 'baseline.json'
+    descriptor.write_text('{}')
+    monkeypatch.setenv('DA_UV_MANAGED', 'true')
+    monkeypatch.setenv('DA_QUALIFIED_IMAGE_BASELINE', str(descriptor))
+    monkeypatch.delenv('DA_DURABLE_WORK_STORE', raising=False)
+    context = SimpleNamespace(paths=paths, db=DatabaseSettings(), config={}, journal=Journal(),
+                              applied=AppliedState(), infra_checks=[])
+    server = SimpleNamespace(shutdown=lambda: None, server_close=lambda: None)
+    monkeypatch.setattr(controller, 'start_ingress', lambda *args: server)
+    monkeypatch.setattr(controller, '_remove_ready', lambda *args: None)
+    monkeypatch.setattr(controller, 'load_context', lambda *args: context)
+    monkeypatch.setattr(controller, 'start_supervisor', lambda *args: Check('supervisor', True, 'up'))
+    monkeypatch.setattr(controller, 'MutationLock', lambda *args: nullcontext())
+    monkeypatch.setattr(controller, 'RuntimeLock', lambda *args: nullcontext())
+    monkeypatch.setattr(boot_observation, 'create_engine', lambda *args, **kwargs: SimpleNamespace(dispose=lambda: None))
+    monkeypatch.setattr(boot_observation.BootObservation, '__init__', lambda *args: None)
+    observation = dict(desired_revision_id='qualified-fixture', local_applied_revision_id='fixture',
+                       normal_ready=False, local_receipt_bound=False, reconciliation='observed-maintenance')
+    monkeypatch.setattr(boot_observation.BootObservation, 'reconcile', lambda *args: observation)
+    def forbidden(*args):
+        raise AssertionError('fixture startup or runtime resumption must stay fenced')
+    monkeypatch.setattr(controller, 'validate_startup', forbidden)
+    monkeypatch.setattr(controller, 'prepare_boot', forbidden)
+    monkeypatch.setattr(boot_observation, 'resume_published_boot', forbidden)
+    entered = []
+    class ObservedExecutor:
+        def __init__(self, context, mode, maintenance_only):
+            entered.append((mode, maintenance_only))
+        def run(self):
+            return 0
+    monkeypatch.setattr(controller, 'Executor', ObservedExecutor)
+    assert controller.boot(paths) == 0
+    assert entered == [('maintenance', True)]
+    status = json.loads(paths.status_file.read_text())
+    assert status['normal_ready'] is False and status['local_receipt_bound'] is False
+    assert status['reconciliation'] == 'observed-maintenance'
+    assert status['detail'] == 'published DB intent reconciled; runtime restart/apply/recovery remains fenced'

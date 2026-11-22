@@ -330,7 +330,7 @@ def update_package_ajax():
 @login_required
 def package_preview():
     from .managed import preview_request
-    if request.method == 'GET' and not any(request.args.get(key) for key in ('candidate_id', 'revision_id', 'attempt_id')):
+    if request.method == 'GET' and not any(request.args.get(key) for key in ('request_id', 'candidate_id', 'revision_id', 'attempt_id')):
         if not managed_installation():
             return ('File not found', 404)
         from docassemble.base.managed_qualification import ENVIRONMENT

@@ -43,9 +43,9 @@ def bridge(publisher, monkeypatch):
 
 def ready_bridge(bridge):
     client, service, _ = bridge
-    response = client.post('/preview', json={'requirement': 'Example>=2', 'idempotency_key': 'prepare'})
-    assert response.status_code == 202, response.json
-    candidate = response.json['id']
+    # This shared recovery/authority fixture intentionally exercises explicit
+    # approval of an internal bare candidate, not routine public orchestration.
+    candidate = service.prepare('2', 'Example>=2', 'prepare')
     claim = service.claim(candidate)
     assert service.publish_ready(claim, result(claim))
     preview = client.get('/preview', query_string={'candidate_id': candidate}).json

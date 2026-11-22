@@ -89,7 +89,10 @@ def bridge_http_path(path, *, recovery=False):
                         '/bundle.css', '/bundle.js', '/adminbundle.js',
                         '/bundlewrapjquery.js', '/bundlenojquery.js') or
                 path.startswith(('/static/', '/logfile/', '/rjs/', '/packagestatic/')))
-    return (path in ('/health_check', '/health_status', '/status.json', '/user/sign-in',
+    # Exactly two opt-in normal paths; recovery/legacy ingress stays unchanged.
+    return ((os.environ.get('DA_PLAYGROUND_OVERLAY_ENABLED') == 'true' and
+             path in ('/playgroundpackages', '/api/playground_overlay')) or
+            path in ('/health_check', '/health_status', '/status.json', '/user/sign-in',
                      '/user/sign-out', '/user/post-sign-in', '/package_preview', '/api/package_preview',
                      '/api/package', '/api/package_update_status', '/updatepackage',
                      '/createplaygroundpackage', '/config', '/logs', '/', '/interview', '/i',

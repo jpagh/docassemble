@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select, update, text
 
 from docassemble.base.managed_preparation import PreparationError
-from test_publication_writers_postgres import publisher  # noqa: F401
+from test_publication_writers_postgres import publisher, adapter  # noqa: F401
 from test_preparation_postgres import protocol, snapshot  # noqa: F401
 from test_historical_rollback_postgres import history, ready
 from test_git_install_postgres import (ready_git, approve, secret_root, CREDENTIAL_DECLARATION,
@@ -74,8 +74,8 @@ def test_git_private_binding_never_enters_public_digest_preview_or_revision(publ
     with publisher.engine.connect() as connection:
         revision = connection.scalar(select(publisher.tables['revision'].c.snapshot).where(
             publisher.tables['revision'].c.id == response['revision_id']))
-    public = json.dumps([revision, publisher.status('1', prepared[0]),
-                         publisher.publication_status('1', revision_id=response['revision_id'])], default=str)
+    public = json.dumps(adapter.json_response_payload([revision, publisher.status('1', prepared[0]),
+                         publisher.publication_status('1', revision_id=response['revision_id'])]), default=str)
     assert 'credential_request_binding' not in public
     for value in binding.values():
         assert value not in public and value not in row['request_digest'] and value not in row['result_digest']

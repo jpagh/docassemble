@@ -146,10 +146,10 @@ class PreparationPoller:
                     stop.set()
                     renewal.join()
                     # Exit reporting follows terminal writes and namespace destruction.
-            except Exception:
-                # Never expose raw tooling output or exception text.
+            except Exception as error:
+                # Only the shared fixed diagnostic allowlist reaches tracked history.
                 return 'fenced' if lost.is_set() else (
-                    'failed' if self.preparation.fail(claim) else 'fenced')
+                    'failed' if self.preparation.fail(claim, error=error) else 'fenced')
             if lost.is_set():
                 return 'fenced'
             return 'ready' if self.preparation.publish_ready(claim, result) else 'fenced'

@@ -22,6 +22,7 @@ def test_fixture_copy_layout_wheel_and_isolated_import(tmp_path):
         _, source, destination = parts
         if source not in ('uv-experiment/executor',
                           'docassemble_base/docassemble/base/managed_records.py',
+                          'docassemble_base/docassemble/base/managed_requests.py',
                           'docassemble_base/docassemble/base/managed_preparation.py',
                           'docassemble_base/docassemble/base/managed_adoption.py',
                           'docassemble_base/docassemble/base/managed_migration.py',
@@ -35,6 +36,7 @@ def test_fixture_copy_layout_wheel_and_isolated_import(tmp_path):
                           'docassemble_base/docassemble/base/managed_artifacts.py',
                           'docassemble_base/docassemble/base/managed_qualification.py',
                           'docassemble_base/docassemble/base/managed_python.py',
+                          'docassemble_base/docassemble/base/managed_json.py',
                           'docassemble_base'):
             continue
         target = root / destination.lstrip('/')
@@ -61,6 +63,16 @@ def test_fixture_copy_layout_wheel_and_isolated_import(tmp_path):
     subprocess.run([str(python), '-I', '-c',
                     'from docassemble_executor.preparation import Preparation; '
                     'from docassemble.base.managed_python import python_target; '
+                    'from docassemble.base.managed_json import json_response_payload; '
+                    'import importlib.util; '
+                    'assert importlib.util.find_spec("docassemble.webapp") is None; '
+                    'assert importlib.util.find_spec("docassemble.base.managed") is None; '
+                    f'import sys; sys.path.insert(0, {str(SOURCE / "uv-experiment/preparation")!r}); '
+                    'import response_payload; '
+                    'assert response_payload.json_response_payload is json_response_payload; '
+                    'from datetime import datetime, timezone; '
+                    'stamp = datetime(2026, 10, 23, tzinfo=timezone.utc); '
+                    'assert json_response_payload({"nested": [stamp, None]}) == {"nested": [stamp.isoformat(), None]}; '
                     'assert python_target()["python"] == ".".join(map(str, __import__("sys").version_info[:2])); '
                     'from docassemble.base.managed_records import preparation_tables; '
                     'from docassemble.base.managed_config import dependency_snapshot; '
@@ -86,7 +98,7 @@ def test_fixture_copy_layout_wheel_and_isolated_import(tmp_path):
                     'import sys; '
                     'assert not any(n == "flask" or n.startswith(("celery", "redis", "docassemble.webapp", "docassemble.base.config")) for n in sys.modules); '
                     'assert build_parser().parse_args(["poll-installation", "--store", "/store", "--baseline", "/baseline", "--once"]).once; '
-                    'assert len(preparation_tables()) == 14; '
+                    'assert len(preparation_tables()) == 15; '
                     'assert "retry_result" in preparation_tables(); '
-                    'print("isolated executor/schema import: 14 tables")'],
+                    'print("isolated executor/schema import: 15 tables")'],
                    check=True, env=env, cwd=tmp_path)

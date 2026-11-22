@@ -25,9 +25,10 @@ def upgrade():
         if isinstance(constraint, CheckConstraint) and 'state IN' in str(constraint.sqltext):
             candidate.constraints.remove(constraint)
     candidate.append_constraint(CheckConstraint("state IN ('queued','preparing','ready','cancelled','expired','failed')"))
+    # Later-added request history has its own migration; exclude in both directions deliberately.
     metadata = next(iter(tables.values())).metadata
     for table in metadata.sorted_tables:
-        if table not in (tables['publication_result'], tables['retry_result'], tables['account_cleanup']):
+        if table not in (tables['publication_result'], tables['retry_result'], tables['account_cleanup'], tables['change_request']):
             op.execute(CreateTable(table))
     if op.get_bind().dialect.name == 'postgresql':
         for statement in readiness_guard_sql(dbtableprefix):
@@ -35,9 +36,11 @@ def upgrade():
 
 
 def downgrade():
+    # Request FKs fail closed transactionally: dropping their history first is deliberate
+    # operator archival work (or disposable-test teardown), never an implicit downgrade.
     tables = preparation_tables(dbtableprefix)
     for table in reversed(next(iter(tables.values())).metadata.sorted_tables):
-        if table not in (tables['publication_result'], tables['retry_result'], tables['account_cleanup']):
+        if table not in (tables['publication_result'], tables['retry_result'], tables['account_cleanup'], tables['change_request']):
             op.drop_table(table.name)
     if op.get_bind().dialect.name == 'postgresql':
         op.execute('DROP FUNCTION "' + dbtableprefix + 'managed_ready_immutable"()')

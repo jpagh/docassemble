@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import stat
 from pathlib import Path
 import tempfile
@@ -15,6 +16,7 @@ from docassemble.base.managed_preparation import Preparation, PreparationError, 
 from docassemble.base.managed_qualification import (
     configured_baseline, require_qualified_inputs, installation_retry_eligible, ENVIRONMENT)
 from docassemble.base.managed import managed_installation
+from docassemble.base.managed_json import json_response_payload
 
 
 class PreviewAuthorizer:
@@ -455,8 +457,8 @@ class QualifiedPublication(Publication):
         if not installation_retry_eligible(terminal):
             raise PreparationError('retry unsupported for uncertain or mutated work')
 
-    def status(self, actor, candidate_id):
-        result = super().status(actor, candidate_id)
+    def status(self, actor, candidate_id, *, read_only=False):
+        result = super().status(actor, candidate_id, read_only=read_only)
         allowed = False
         with self.engine.begin() as connection:
             self._environment(connection)
@@ -571,9 +573,8 @@ def _service(api, *, publication):
 
 RESTART_REQUIRED = (
     'Managed application requires maintenance and restart; restart=false is unsupported. '
-    'No intent was changed. To prepare without applying, POST /api/package_preview '
-    'with action=prepare, requirement, operation and idempotency_key, omitting restart; '
-    'inspect the candidate before a separate explicit approval.'
+    'No intent was changed. Routine package changes build then apply in one request; '
+    'core and configuration changes require preparation and explicit approval.'
 )
 
 
@@ -643,9 +644,24 @@ def package_change(upload_field='zip'):
                 'pre_change_checkpoint': body.get('pre_change_checkpoint', False)}
 
 
-def preview_request(api=False, package=False, upload_field='zip', zip_factory=None):
-    from flask import request, jsonify
+def capture_origin(api=False):
+    from flask import current_app, request
     from flask_login import current_user
+    if not api:
+        return {'mode': 'browser'}
+    from docassemble.webapp.api.helpers import get_api_key
+    from docassemble.webapp.utils.api_key import encrypt_api_key
+    from docassemble.webapp.utils.request import get_requester_ip
+    return {'mode': 'api', 'record': 'da:apikey:userid:' + str(current_user.id) + ':key:' +
+            encrypt_api_key(get_api_key(), current_app.secret_key) + ':info',
+            'ip': get_requester_ip(request),
+            'referer': re.sub(r'\?.*', '', request.referrer or request.headers.get('Origin') or '')}
+
+
+def preview_request(api=False, package=False, upload_field='zip', zip_factory=None):
+    from flask import request, jsonify, current_app
+    from flask_login import current_user
+    from docassemble.base.managed_requests import ManagedRequests
     if not managed_installation():
         return ('File not found', 404)
     if not current_user.is_authenticated:
@@ -653,7 +669,25 @@ def preview_request(api=False, package=False, upload_field='zip', zip_factory=No
     try:
         service = preview_service(api)
         actor = str(current_user.id)
+        tracked = ManagedRequests(service)
+
+        def response(request_id, accepted=False):
+            data = tracked.status(actor, request_id, api=api)
+            code = 202 if accepted and not data['terminal'] else 200
+            reply = jsonify(json_response_payload(data))
+            if code == 202:
+                reply.headers['Location'] = data['status_url']
+            if not data['terminal']:
+                reply.headers['Retry-After'] = '2'
+            return reply, code
+
         if request.method == 'GET' and zip_factory is None:
+            request_id = request.args.get('request_id')
+            if request_id:
+                if any(request.args.get(key) for key in ('candidate_id', 'revision_id', 'attempt_id')):
+                    raise PreparationError('provide one status identity')
+                validate_candidate_id(request_id)
+                return response(request_id)
             revision = request.args.get('revision_id')
             attempt = request.args.get('attempt_id')
             if revision or attempt:
@@ -662,19 +696,24 @@ def preview_request(api=False, package=False, upload_field='zip', zip_factory=No
                 for identity in (revision, attempt):
                     if identity:
                         validate_candidate_id(identity)
-                return jsonify(service.publication_status(actor, revision_id=revision, attempt_id=attempt))
+                observed = service.publication_status(actor, revision_id=revision, attempt_id=attempt)
+                request_id = tracked.find(attempt_id=observed['attempt_id'])
+                return response(request_id) if request_id else jsonify(json_response_payload(observed))
             candidate = request.args.get('candidate_id')
             if not candidate:
                 raise PreparationError('candidate id required')
             validate_candidate_id(candidate)
-            status = service.status(actor, candidate)
+            request_id = tracked.find(candidate_id=candidate)
+            status = service.status(actor, candidate, read_only=bool(request_id))
             if status['state'] == 'published':
                 with service.engine.begin() as connection:
                     publications = service.tables['publication_result']
                     revision = connection.scalar(select(publications.c.revision_id).where(
                         publications.c.candidate_id == candidate))
-                return jsonify(service.publication_status(actor, revision_id=revision))
-            return jsonify(status)
+                observed = service.publication_status(actor, revision_id=revision)
+                selected = tracked.find(attempt_id=observed['attempt_id'])
+                return response(selected) if selected else jsonify(json_response_payload(observed))
+            return response(request_id) if request_id else jsonify(json_response_payload(status))
         body = package_change(upload_field) if package else (
             request.get_json(silent=True) if request.is_json else request.form)
         if zip_factory is not None:
@@ -689,11 +728,14 @@ def preview_request(api=False, package=False, upload_field='zip', zip_factory=No
         if action in ('prepare', 'approve', 'retry') and restart is not True:
             raise PreparationError(RESTART_REQUIRED)
         if action == 'prepare':
+            if body.get('operation', 'add') in ('add', 'update', 'remove') and not isinstance(service, QualifiedPublication):
+                raise PreparationError('approval unsupported until publication and executor qualification')
+            origin = capture_origin(api)
             if zip_factory is not None:
                 with zip_factory() as (path, declaration):
                     candidate = service.prepare_zip(actor, path, body.get('idempotency_key') or str(uuid.uuid4()),
                                                     declaration=declaration)
-                return jsonify(service.status(actor, candidate)), 202
+                return jsonify(json_response_payload(service.status(actor, candidate))), 202
             if 'zip_upload' in body:
                 # The client supplies bytes, never a filesystem path. The private
                 # request temporary is removed even on authorization/build failure.
@@ -701,12 +743,12 @@ def preview_request(api=False, package=False, upload_field='zip', zip_factory=No
                     path = Path(directory) / 'upload.zip'
                     body['zip_upload'].save(path)
                     path.chmod(0o600)
-                    candidate = service.prepare_zip(actor, path,
+                    request_id = tracked.submit(actor, body.get('requirement'),
                         body.get('idempotency_key') or (str(uuid.uuid4()) if not api else None),
-                        declaration=body.get('requirement'),
+                        secret=current_app.secret_key, origin=origin, upload=path,
                         pre_change_checkpoint=(body.get('pre_change_checkpoint', False) if request.is_json else
                                                body.get('pre_change_checkpoint') == 'true'))
-                return jsonify(service.status(actor, candidate)), 202
+                return response(request_id, accepted=True)
             assignment = body.get('assign_owner', False)
             if not request.is_json and assignment == 'true':
                 assignment = True
@@ -722,7 +764,8 @@ def preview_request(api=False, package=False, upload_field='zip', zip_factory=No
                     release = {'mode': body.get('release_mode') or 'latest-stable'}
                     if body.get('release_version'):
                         release['version'] = body.get('release_version')
-            candidate = service.prepare(actor, body.get('requirement'), body.get('idempotency_key'),
+            request_id = tracked.submit(actor, body.get('requirement'), body.get('idempotency_key'),
+                secret=current_app.secret_key, origin=origin,
                 operation=body.get('operation', 'add'), restart=restart,
                 assign_owner=assignment, contribution_id=body.get('contribution_id'),
                 release_selection=release, rollback_revision=body.get('rollback_revision'),
@@ -731,12 +774,18 @@ def preview_request(api=False, package=False, upload_field='zip', zip_factory=No
                 assign_owners=(body.get('assign_owners') if request.is_json else
                                [name.strip() for name in body.get('assign_owners', '').split(',') if name.strip()])
                               if body.get('operation') == 'rollback' else None)
-            return jsonify(service.status(actor, candidate)), 202
+            return response(request_id, accepted=True)
         candidate = body.get('candidate_id')
         if action == 'cancel' and candidate:
             validate_candidate_id(candidate)
             service.cancel(actor, candidate)
-            return jsonify(service.status(actor, candidate))
+            request_id = tracked.find(candidate_id=candidate)
+            if request_id:
+                with service.engine.begin() as connection:
+                    environment = service._environment(connection)
+                    tracked.reconcile(connection, environment, tracked._row(connection, request_id))
+                return response(request_id)
+            return jsonify(json_response_payload(service.status(actor, candidate)))
         if action in ('approve', 'retry'):
             if not isinstance(service, QualifiedPublication):
                 raise PreparationError('approval unsupported until publication and executor qualification')
@@ -747,13 +796,15 @@ def preview_request(api=False, package=False, upload_field='zip', zip_factory=No
                 acknowledge = body.get('acknowledge_database_unchanged', False)
                 if not request.is_json:
                     acknowledge = acknowledge == 'true'
-                result = service.approve(actor, candidate, body.get('result_digest'), body.get('idempotency_key'),
-                                        acknowledge_database_unchanged=acknowledge)
+                request_id = tracked.command(actor, action, body.get('idempotency_key'),
+                    secret=current_app.secret_key, origin=capture_origin(api), candidate_id=candidate,
+                    result_digest=body.get('result_digest'), acknowledge_database_unchanged=acknowledge)
             else:
                 revision = body.get('revision_id')
                 validate_candidate_id(revision)
-                result = service.retry(actor, revision, body.get('idempotency_key'))
-            return jsonify(result), 202
+                request_id = tracked.command(actor, action, body.get('idempotency_key'),
+                    secret=current_app.secret_key, origin=capture_origin(api), revision_id=revision)
+            return response(request_id, accepted=True)
         raise PreparationError('unsupported managed operation')
     except PreparationError as error:
         message = str(error)
@@ -763,9 +814,14 @@ def preview_request(api=False, package=False, upload_field='zip', zip_factory=No
             'idempotency key body mismatch': 'idempotency-conflict',
             RESTART_REQUIRED: 'restart-required',
         }.get(message, 'rejected')
-        # PreparationError messages are fixed, request-independent literals
-        # (AST-verified), so they are safe client diagnostics. Unexpected
-        # exceptions may embed declarations, SQL, credentials or bundle paths.
+        # Only the application-owned route template and a fixed method may
+        # identify the call; never interpolate URL/query/body/credential values.
+        if code == 'restart-required':
+            method = request.method if request.method in ('POST', 'DELETE', 'PUT', 'PATCH') else 'REQUEST'
+            path = request.url_rule.rule if request.url_rule is not None else '/package_preview'
+            message = method + ' ' + path + ': ' + message
+        # Other PreparationError messages are fixed, request-independent literals.
+        # Unexpected exceptions may embed SQL, credentials or bundle paths.
         return jsonify(error=message, code=code), 403 if code == 'forbidden' else 409
     except Exception:
         return jsonify(error='Managed request rejected.', code='rejected'), 409

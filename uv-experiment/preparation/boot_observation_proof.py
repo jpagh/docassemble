@@ -1,6 +1,7 @@
 """Independent readback of real published intent across bounded cold boot."""
 import hashlib
 import json
+from response_payload import json_response_payload
 from pathlib import Path
 import sys
 import urllib.error
@@ -66,7 +67,7 @@ def main():
     }
     if action == 'capture':
         (ROOT / 'invariants.json').write_text(json.dumps(current, indent=2))
-        (ROOT / 'before-runtime.json').write_text(json.dumps(runtime_status(environment), indent=2))
+        (ROOT / 'before-runtime.json').write_text(json.dumps(json_response_payload(runtime_status(environment)), indent=2))
         print('PASS captured actual published DB intent, attempt, immutable intent, material and invocation invariants', flush=True)
         return
     assert action == 'verify'
@@ -87,7 +88,7 @@ def main():
     assert request('/user/sign-in')[0] == 503
     assert not status['recovery_available'] and not status['locked_converged']
     assert not any(name == 'flask' or name.startswith('docassemble.webapp') for name in sys.modules)
-    (ROOT / ('observed-' + str(status['host_generation']) + '.json')).write_text(json.dumps(status, indent=2))
+    (ROOT / ('observed-' + str(status['host_generation']) + '.json')).write_text(json.dumps(json_response_payload(status), indent=2))
     print('PASS cold boot reconciles desired/applied divergence and ' + status['publication']['installation'] +
           '; durable HostEnvironment generation ' + str(status['host_generation']) + '; no sync/schema/runtime mutation or slot release', flush=True)
 

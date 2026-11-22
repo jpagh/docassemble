@@ -145,6 +145,13 @@ class Publication(Preparation):
         body_digest = digest(body)
         with self.engine.begin() as connection:
             environment = self._environment(connection)
+            request_guard = getattr(self, 'request_guard', None)
+            if request_guard is not None and not system:
+                request_guard(connection, actor, candidate_id, result_digest, idempotency_key)
+            command_write = getattr(self, 'command_write_ahead', None)
+            if command_write is not None and not system:
+                self._authorize(connection, actor, 'approve', self._candidate(connection, candidate_id))
+                command_write(connection, actor, candidate_id, body_digest, result_digest, idempotency_key)
             records = self.tables['publication_result']
             previous = connection.execute(select(records).where(
                 records.c.actor_id == actor, records.c.key == idempotency_key)).mappings().first()
@@ -153,6 +160,8 @@ class Publication(Preparation):
                 self._authorize(connection, actor, 'approve', candidate)
                 if previous['request_digest'] != body_digest:
                     raise PreparationError('idempotency key body mismatch')
+                if command_write is not None:
+                    self.request_result(connection, dict(previous))
                 return self._result(previous)
             candidate = self._candidate(connection, candidate_id)
             if (candidate['operation'] in ('adoption', 'migration')) != system:
@@ -367,6 +376,9 @@ class Publication(Preparation):
             row = dict(actor_id=actor, key=idempotency_key, request_digest=body_digest,
                        candidate_id=candidate_id, revision_id=revision_id, attempt_id=attempt_id)
             connection.execute(records.insert().values(**row))
+            request_result = getattr(self, 'request_result', None)
+            if request_result is not None and not system:
+                request_result(connection, row)
             return self._result(row)
 
     def _restore_contributions(self, connection, actor, candidate):
@@ -419,9 +431,14 @@ class Publication(Preparation):
             revision, candidate = self._published_revision(
                 connection, previous['revision_id'] if previous else revision_id)
             self._authorize(connection, actor, 'retry', candidate)
+            command_write = getattr(self, 'command_write_ahead', None)
+            if command_write is not None:
+                command_write(connection, actor, candidate['id'], body_digest, candidate['result_digest'], idempotency_key)
             if previous:
                 if previous['request_digest'] != body_digest:
                     raise PreparationError('idempotency key body mismatch')
+                if command_write is not None:
+                    self.request_result(connection, dict(previous))
                 return self._retry_result(previous)
             if environment['desired_revision_id'] != revision_id:
                 raise PreparationError('retry requires current desired revision')
@@ -441,6 +458,9 @@ class Publication(Preparation):
             row = dict(actor_id=actor, key=idempotency_key, request_digest=body_digest,
                        revision_id=revision_id, attempt_id=attempt_id)
             connection.execute(records.insert().values(**row))
+            command_result = getattr(self, 'request_result', None)
+            if command_result is not None:
+                command_result(connection, row)
             return self._retry_result(row)
 
     def _check_retry(self, connection, environment, revision, candidate):

@@ -27,6 +27,8 @@ RUN chmod 755 /usr/local/bin/uv /usr/local/libexec/uv-pinned \
 COPY --from=uvbin /uvx /usr/local/bin/uvx
 
 ENV DA_UV_MANAGED=true \
+    DA_PLAYGROUND_OVERLAY_ENABLED=false \
+    DA_PLAYGROUND_SITE=/var/lib/docassemble/playground-site \
     DA_ENVIRONMENT_USER=da-environment \
     UV_PYTHON_INSTALL_DIR=/usr/share/docassemble/uv-python \
     UV_CACHE_DIR=/var/cache/docassemble/uv \
@@ -39,10 +41,22 @@ ENV DA_UV_MANAGED=true \
     DA_MANAGED_SECRET_ROOT=/var/lib/docassemble-build/secrets \
     DA_RUN_DIR=/var/run/docassemble \
     DA_RECOVERY_RUN_DIR=/var/run/docassemble/recovery \
+    PYTHONDONTWRITEBYTECODE=1 \
     PATH=/usr/share/docassemble/executor-venv/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 
 COPY uv-experiment/executor /opt/docassemble-executor
 COPY uv-experiment/fixture /opt/docassemble-fixture
+# Fixed proof producer/collector dependencies only; never a mounted callback.
+COPY uv-experiment/preparation/playground_control_handoff.py \
+     uv-experiment/preparation/playground_control_audit.py \
+     uv-experiment/preparation/playground_control_authority.py \
+     uv-experiment/preparation/playground_control_resumption.py \
+     uv-experiment/preparation/playground_control_retained.py \
+     uv-experiment/preparation/playground_control_collector.py \
+     uv-experiment/preparation/playground_control_runner.py \
+     uv-experiment/preparation/playground_control_credentials.py \
+     uv-experiment/preparation/playground_control_diagnostics.py \
+     /opt/da-proof-sources/uv-experiment/preparation/
 COPY Docker/managed-startup.sh Docker/initialize.sh /opt/docassemble-fixture/
 COPY Docker /opt/da-repo/Docker
 RUN cp /opt/da-repo/Docker/*.sh /usr/share/docassemble/webapp/ \
@@ -60,6 +74,7 @@ COPY Docker/config/config.yml.dist /opt/docassemble-fixture/config/config.yml.di
 COPY docassemble_webapp/docassemble.wsgi /usr/share/docassemble/webapp/docassemble.wsgi
 # Preserve the executor wheel's repository-relative shared-schema include.
 COPY docassemble_base/docassemble/base/managed_python.py /docassemble_base/docassemble/base/managed_python.py
+COPY docassemble_base/docassemble/base/managed_json.py /docassemble_base/docassemble/base/managed_json.py
 COPY docassemble_base/docassemble/base/managed_preparation.py /docassemble_base/docassemble/base/managed_preparation.py
 COPY docassemble_base/docassemble/base/managed_migration.py /docassemble_base/docassemble/base/managed_migration.py
 COPY docassemble_base/docassemble/base/managed_adoption.py /docassemble_base/docassemble/base/managed_adoption.py
@@ -71,6 +86,7 @@ COPY docassemble_base/docassemble/base/managed_config.py /docassemble_base/docas
 COPY docassemble_base/docassemble/base/managed_git.py /docassemble_base/docassemble/base/managed_git.py
 COPY docassemble_base/docassemble/base/managed_direct.py /docassemble_base/docassemble/base/managed_direct.py
 COPY docassemble_base/docassemble/base/managed_artifacts.py /docassemble_base/docassemble/base/managed_artifacts.py
+COPY docassemble_base/docassemble/base/managed_requests.py /docassemble_base/docassemble/base/managed_requests.py
 COPY docassemble_base/docassemble/base/managed_records.py /docassemble_base/docassemble/base/managed_records.py
 COPY docassemble_base/docassemble/base/managed_qualification.py /docassemble_base/docassemble/base/managed_qualification.py
 COPY docassemble_base /opt/da-sources/docassemble_base

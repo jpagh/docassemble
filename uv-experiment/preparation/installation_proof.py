@@ -1,4 +1,4 @@
-"""Real pinned-uv preparation -> internal approval -> stopped frozen apply proof.
+"""Real pinned-uv one-request continuation -> stopped frozen apply proof.
 
 No Flask/Celery/Redis runtime in this process or disposable container. This is
 NOT normal service/recovery or public browser/API qualification.
@@ -6,6 +6,7 @@ NOT normal service/recovery or public browser/API qualification.
 from docassemble.base.managed_python import python_target
 import copy
 import json
+from response_payload import json_response_payload
 import os
 from pathlib import Path
 import pwd
@@ -54,19 +55,20 @@ def main():
         connection.execute(tables['environment_state'].insert().values(id=1, managed=True,
             desired_revision_id='baseline', publication_generation=1, input_generation=1,
             target_generation=1, runtime_generation=1, snapshot=baseline))
-    candidate = publisher.prepare('alice', 'six==1.17.0', 'prepare')
+    from request_proof import submit_request, continue_request
+    request_id, candidate = submit_request(publisher, 'alice', 'six==1.17.0', 'prepare')
     command = ['runuser', '-u', 'da-environment', '--', sys.executable, '-m',
                'docassemble_executor.preparation_poller', '--store', str(store), '--once']
     prepared = subprocess.run(command, capture_output=True, text=True, timeout=600)
     assert prepared.returncode == 0 and prepared.stdout.strip() == 'ready', prepared.stderr
     status = publisher.status('alice', candidate)
     result = status['preview']
-    approved = publisher.approve('alice', candidate, status['result_digest'], 'approve')
+    approved = continue_request(publisher, 'alice', request_id)
     digest = result['bundle']['digest']
     verify_retained(store / digest, digest)
     (root / 'attestation.json').write_text(json.dumps(result, indent=2, sort_keys=True))
     (root / 'baseline.json').write_text(json.dumps(baseline))
-    print('PASS independent DB preparation -> internal atomic approval with exact retained digest ' + digest, flush=True)
+    print('PASS independent tracked request -> digest-bound atomic publication with exact retained digest ' + digest, flush=True)
     audit = Path('/var/log/docassemble-uv-invocations.log')
     (root / 'preparation-uv-invocations.log').write_text(audit.read_text())
     audit.write_text('')
@@ -204,7 +206,7 @@ def main():
     print('PASS crash before local journal and after mutation-start remain fenced; no installation/recovery loop', flush=True)
     assert not any(name == 'flask' or name.startswith(('celery', 'redis', 'docassemble.webapp')) for name in sys.modules)
     print('PASS no Flask/docassemble runtime imports; Redis/Celery absent from execution container', flush=True)
-    (root / 'publication-status.json').write_text(json.dumps(publisher.publication_status('alice', attempt_id=approved['attempt_id']), indent=2))
+    (root / 'publication-status.json').write_text(json.dumps(json_response_payload(publisher.publication_status('alice', attempt_id=approved['attempt_id'])), indent=2))
     with engine.begin() as connection:
         connection.execute(text('DROP SCHEMA installation_proof CASCADE'))
     engine.dispose()

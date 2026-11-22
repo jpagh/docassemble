@@ -16,6 +16,10 @@ STATE = '/var/lib/docassemble/managed'
 SCRIPT = '/opt/docassemble-fixture/bypass_runtime.py'
 CONFIG = '/var/run/docassemble/managed-supervisor/supervisord.conf'
 AUDIT = '/var/log/docassemble-uv-invocations.log'
+BASELINE = '/etc/docassemble/qualified-image/baseline.json'
+EXECUTOR = '/usr/share/docassemble/executor-venv/bin/python'
+PREPARATION = Path(__file__).resolve().parents[1] / 'preparation'
+SETUP_DIR = '/tmp/bypass-preparation'
 SHELLS = ('reset.sh', 'update.sh', 'sync.sh', 'run-uwsgi.sh', 'run-apache.sh',
           'run-nginx.sh', 'restart-nginx.sh', 'restart-post-logrotate.sh', 'run-certbot.sh',
           'run-postgresql.sh', 'run-redis.sh', 'run-syslogng.sh', 'run-rabbitmq.sh', 'run-nascent.sh')
@@ -91,14 +95,22 @@ def main():
         evidence.write('unadopted-certbot.txt', legacy_certbot.stdout + legacy_certbot.stderr)
         check(legacy_certbot.returncode == 0 and 'certbot 5.7.0' in legacy_certbot.stdout,
               'unadopted Certbot entrypoint no longer reaches the inherited tool')
-        docker.start(NAME, args.image)
+        docker.start(NAME, args.image, env={'DA_QUALIFIED_IMAGE_BASELINE': BASELINE})
         layout = docker.runtime_layout(NAME)
         RUNTIME = layout.python
         wait(lambda: http.status('/health_check?ready=1') == 200, 900)
+        # The static consumer inventory is not proof of an operator-provisioned
+        # publication baseline. Use the same explicit setup as image-bridge phases.
+        docker.exec(NAME, ['mkdir', '-p', SETUP_DIR])
+        for script in ('image_bridge_proof.py', 'response_payload.py'):
+            docker.run(['cp', str(PREPARATION / script), NAME + ':' + SETUP_DIR + '/' + script])
+        setup = docker.exec(NAME, [EXECUTOR, SETUP_DIR + '/image_bridge_proof.py', 'setup'], check_result=False)
+        evidence.write('qualified-setup.txt', setup.stdout + setup.stderr)
+        check(setup.returncode == 0, 'qualified bypass setup failed: ' + setup.stdout + setup.stderr)
         qualification = status()['consumer_qualification']
         check(qualification['complete'] is True
               and qualification.get('bypass_fence_proof') == 'legacy-cli-intent-stale-task',
-              'full qualification lost the 04b3a fence evidence')
+              'consumer inventory lost the declared 04b3a fence coverage')
         fences('normal')
         finish('normal', runtime())
         finish('normal-flag-off', runtime('all', '--flag-off'))

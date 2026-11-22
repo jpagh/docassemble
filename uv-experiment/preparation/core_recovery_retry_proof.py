@@ -1,5 +1,6 @@
 """Controlled runtime-side real administrator authorization; no HTTP admission needed."""
 import json
+from response_payload import json_response_payload
 import os
 import sys
 
@@ -48,7 +49,7 @@ def main():
     service = QualifiedPublication(engine, authorizer, lambda *_: {}, prefix, configured_baseline())
     retry = assert_exact_revision_retry(service, '1', revision, 'recovered-exact-retry')
     print('PASS real administrator-authorized exact-revision retry; immutable intent/prior terminal preserved; one pending attempt/slot')
-    print('PROOF_RETRY=' + json.dumps(retry, sort_keys=True))
+    print('PROOF_RETRY=' + json.dumps(json_response_payload(retry), sort_keys=True))
 
 
 if __name__ == '__main__':

@@ -4,6 +4,7 @@ Uses an isolated schema and disposable builder venvs. The first pending slot is
 released by the proof fixture, NOT by reporting a successful installation.
 """
 from docassemble.base.managed_python import python_target
+from docassemble.base.managed_json import json_response_payload
 import importlib.util
 import json
 import os
@@ -140,7 +141,7 @@ def main():
             service.observe_config({'python packages': ['six==1.16.0']}, environ={})
             evidence['later_drift'] = service.publication_status('2', revision_id=previous['revision_id'])['config_drift']
             assert evidence['later_drift'] == {'pending': True, 'observed_generation': 3, 'committed_generation': 2}
-        print(json.dumps(evidence, indent=2, sort_keys=True))
+        print(json.dumps(json_response_payload(evidence), indent=2, sort_keys=True))
         print('PASS: pinned uv config 1.16.0 -> 1.17.0, atomic PostgreSQL publication, interactive state unchanged')
     finally:
         engine.dispose()

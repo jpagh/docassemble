@@ -79,7 +79,7 @@ def prove_api():
     from sqlalchemy import select
     from docassemble.webapp.api.helpers import add_api_key
     from docassemble.webapp.extensions import db
-    from docassemble.webapp.packages.managed import preview_service
+    from docassemble.webapp.packages.managed import QualifiedPublication, preview_service
     from docassemble.webapp.packages.models import Package, PackageAuth
     from docassemble.webapp.users.models import UserModel
     # Exercise the handlers even if an already-running app has stale UI flags.
@@ -104,11 +104,12 @@ def prove_api():
             actor = db.session.scalar(select(UserModel.id).where(UserModel.email == 'admin@example.com'))
             read_key = add_api_key(actor, 'Bypass proof read-only', 'none', [], permissions=['read_packages'])
             service = preview_service()
+            assert isinstance(service, QualifiedPublication), 'bypass proof requires the provisioned publication baseline'
         assert read_key
         read_headers = {'X-API-Key': read_key}
         sentinel = 'bypass-secret-token SQL Traceback /var/lib/docassemble/managed/private'
 
-        def refused(response, code):
+        def refused(response, code, call=None):
             # Ticket 07: distinguishable fixed, redacted {error, code} refusals;
             # neither request/provider text nor credentials may cross this boundary.
             assert response.status_code == (403 if code == 'forbidden' else 409), response.text
@@ -121,9 +122,11 @@ def prove_api():
             if code == 'forbidden':
                 assert response.json['error'] == 'forbidden', response.text
             if code == 'restart-required':
-                # Ticket 07: refusal must explain the explicit prepare/approve alternative.
-                assert 'POST /api/package_preview' in response.json['error'], response.text
-                assert 'separate explicit approval' in response.json['error'], response.text
+                # Ticket 07/27: the refusal must name the call it refused and explain the
+                # prepare/approve alternative for core and configuration changes.
+                assert call is not None, 'restart-required refusals must declare the call'
+                assert call in response.json['error'], response.text
+                assert 'explicit approval' in response.json['error'], response.text
 
         def intent_snapshot():
             # Ticket-07 acceptance: candidate preparation/cancellation changes neither
@@ -159,32 +162,38 @@ def prove_api():
                 # values here use restart-required, not a raw 'managed' substring.
                 # Git's missing explicit name is rejected during shape translation,
                 # before the restart policy (the shim never infers a package name).
-                refused(response, 'rejected' if 'github_url' in data else 'restart-required')
+                refused(response, 'rejected' if 'github_url' in data else 'restart-required',
+                        call='POST /api/package')
             response = client.delete('/api/package?package=docassemble.refused&restart=' + restart, headers=headers)
             assert response.status_code == 409, response.text
-            refused(response, 'restart-required' if restart == 'false' else 'rejected')
+            refused(response, 'restart-required' if restart == 'false' else 'rejected',
+                    call='DELETE /api/package')
         assert intent_snapshot() == before
         assert uv_log.read_bytes() == uv_before
 
         prepare = {'pip': 'docassemble.refused', 'idempotency_key': 'bypass-proof-' + str(uuid.uuid4())}
         # Ticket 07: a read-only token cannot mutate, even for the same admin.
         refused(client.post('/api/package', json=prepare, headers=read_headers), 'forbidden')
-        # Ticket 07: POST is prepare-only (202 + durable candidate identity), never
-        # legacy install/dispatch/approval. No solve or publication is requested here.
+        # Ticket 27: accept a tracked routine request, then cancel before dispatch.
+        # No builder, continuation or publication is run in this bypass proof.
         prepared = client.post('/api/package', json=prepare, headers=headers)
         assert prepared.status_code == 202, prepared.text
         candidate = prepared.json['candidate_id']
+        request_id = prepared.json['request_id']
         assert candidate == prepared.json['id'] and str(uuid.UUID(candidate)) == candidate, prepared.text
-        assert prepared.json['state'] == 'queued', prepared.text
-        assert prepared.json['installation_requested'] is False, prepared.text
+        assert str(uuid.UUID(request_id)) == request_id and request_id != candidate, prepared.text
+        assert prepared.json['state'] == prepared.json['candidate_state'] == 'queued', prepared.text
+        assert prepared.json['installation_requested'] is False and prepared.json['approval_supported'] is False, prepared.text
+        assert prepared.json['attempt_id'] is None and prepared.json['revision_id'] is None, prepared.text
         status_path = '/api/package?candidate_id=' + candidate
         # Ticket 07: a valid candidate id returns authorized status (200), not inventory.
         for credential in (headers, read_headers):
             response = client.get(status_path, headers=credential)
             assert response.status_code == 200, response.text
-            assert response.json['candidate_id'] == candidate, response.text
-            assert response.json['state'] == 'queued', response.text
-            assert response.json['installation_requested'] is False, response.text
+            assert response.json['candidate_id'] == candidate and response.json['request_id'] == request_id, response.text
+            assert response.json['state'] == response.json['candidate_state'] == 'queued', response.text
+            assert response.json['installation_requested'] is False and response.json['approval_supported'] is False, response.text
+            assert response.json['attempt_id'] is None and response.json['revision_id'] is None, response.text
         refused(client.get(status_path), 'forbidden')
         refused(client.post('/api/package_preview', json={'action': 'cancel', 'candidate_id': candidate},
                             headers=read_headers), 'forbidden')
@@ -196,12 +205,14 @@ def prove_api():
             assert response.status_code == 409, response.text
         response = client.post('/restart_ajax', data={'csrf_token': token, 'action': 'restart'})
         assert response.status_code == 409, response.text
-        # Ticket-07 acceptance: cancel the unapproved candidate; intent/runtime and
-        # uv evidence remain unchanged across all refused legacy and managed calls.
+        # Cancel the tracked request before dispatch; its failed terminal state
+        # records a cancelled candidate, not a legacy candidate-only envelope.
         response = client.post('/api/package_preview', json={'action': 'cancel', 'candidate_id': candidate}, headers=headers)
         assert response.status_code == 200, response.text
-        assert response.json['candidate_id'] == candidate and response.json['state'] == 'cancelled', response.text
-        assert response.json['installation_requested'] is False, response.text
+        assert response.json['candidate_id'] == candidate and response.json['request_id'] == request_id, response.text
+        assert response.json['state'] == 'failed' and response.json['candidate_state'] == 'cancelled', response.text
+        assert response.json['terminal'] is True and response.json['installation_requested'] is False, response.text
+        assert response.json['attempt_id'] is None and response.json['revision_id'] is None, response.text
         after = client.get('/api/package', headers=headers)
         refused(after, 'rejected')
         assert after.json == missing.json, after.text
