@@ -14,6 +14,7 @@ import math
 import mimetypes
 import os
 import re
+from docassemble.base.managed import reject_legacy_operation
 import shutil
 import subprocess
 from subprocess import Popen, PIPE
@@ -1467,6 +1468,7 @@ def user_can_edit_package(pkgname=None, giturl=None):
 
 
 def uninstall_package(packagename):
+    reject_legacy_operation('legacy package removal intent')
     # logmessage("server uninstall_package: " + packagename)
     existing_package = db.session.execute(select(Package).filter_by(name=packagename, active=True).order_by(Package.id.desc())).first()
     if existing_package is None:
@@ -1499,6 +1501,7 @@ def summarize_results(results, logmessages, html=True):
 
 
 def install_zip_package(packagename, file_number):
+    reject_legacy_operation('legacy ZIP package intent')
     # logmessage("install_zip_package: " + packagename + " " + str(file_number))
     existing_package = db.session.execute(select(Package).filter_by(name=packagename).order_by(Package.id.desc()).with_for_update()).scalar()
     if existing_package is None:
@@ -1523,6 +1526,7 @@ def install_zip_package(packagename, file_number):
 
 
 def install_git_package(packagename, giturl, branch):
+    reject_legacy_operation('legacy Git package intent')
     # logmessage("install_git_package: " + packagename + " " + str(giturl))
     giturl = str(giturl).rstrip('/')
     if branch is None or str(branch).lower().strip() in ('none', ''):
@@ -1557,6 +1561,7 @@ def install_git_package(packagename, giturl, branch):
 
 
 def install_pip_package(packagename, limitation):
+    reject_legacy_operation('legacy pip package intent')
     # logmessage("install_pip_package: " + packagename + " " + str(limitation))
     existing_package = db.session.execute(select(Package).filter_by(name=packagename).order_by(Package.id.desc()).with_for_update()).scalar()
     if existing_package is None:
@@ -2445,6 +2450,7 @@ def indent_by(text, num):
 
 
 def call_sync():
+    reject_legacy_operation('legacy sync dispatch')
     if not USING_SUPERVISOR:
         return
     args = SUPERVISORCTL + ['-s', 'http://localhost:9001', 'start', 'sync']

@@ -19,7 +19,11 @@ if os.path.exists(SOCKET_PATH):
 
     def _call(lang, method, pargs, kwargs):
         sock = _get_conn()
-        payload = msgpack.packb([lang, method, pargs, kwargs])
+        request = [lang, method, pargs, kwargs]
+        if os.environ.get('DA_UV_MANAGED') == 'true':
+            from docassemble.base.managed_services import accepted_caller
+            request.append(accepted_caller())
+        payload = msgpack.packb(request)
         sock.sendall(struct.pack('>I', len(payload)) + payload)
         header = _recvexactly(sock, 4)
         n = struct.unpack('>I', header)[0]

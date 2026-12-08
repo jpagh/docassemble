@@ -1,3 +1,8 @@
+from docassemble.base.managed import reject_legacy_operation
+
+if __name__ == '__main__':
+    reject_legacy_operation('legacy update CLI')
+
 import os
 import sys
 import socket
@@ -94,6 +99,7 @@ def remove_inactive_hosts(start_time=None):
 
 
 def clear_invalid_package(start_time=None):
+    reject_legacy_operation('legacy package cleanup')
     if start_time is None:
         start_time = time.time()
     logmessage("clear_invalid_package: starting after " + str(time.time() - start_time) + " seconds")
@@ -113,6 +119,7 @@ def clear_invalid_package(start_time=None):
 
 
 def clear_invalid_package_auth(start_time=None):
+    reject_legacy_operation('legacy package authorization cleanup')
     if start_time is None:
         start_time = time.time()
     logmessage("clear_invalid_package_auth: starting after " + str(time.time() - start_time) + " seconds")
@@ -122,6 +129,7 @@ def clear_invalid_package_auth(start_time=None):
 
 
 def check_for_updates(start_time=None, invalidate_cache=True, full=True):
+    reject_legacy_operation('legacy package reconciliation')
     if start_time is None:
         start_time = time.time()
     logmessage("check_for_updates: starting after " + str(time.time() - start_time) + " seconds")
@@ -417,6 +425,7 @@ def check_for_updates(start_time=None, invalidate_cache=True, full=True):
 
 
 def update_versions(session, start_time=None):
+    reject_legacy_operation('legacy installed-version projection')
     if start_time is None:
         start_time = time.time()
     logmessage("update_versions: starting after " + str(time.time() - start_time) + " seconds")
@@ -470,6 +479,7 @@ def add_dependencies(session, user_id, start_time=None):
     through the installation of docassemble.webapp, or it may be installed because
     it is a dependency of a package installed because it was given a Package entry.
     """
+    reject_legacy_operation('legacy dependency discovery')
     if start_time is None:
         start_time = time.time()
     # logmessage('add_dependencies: user_id is ' + str(user_id))
@@ -523,6 +533,7 @@ def add_dependencies(session, user_id, start_time=None):
 
 
 def fix_names():
+    reject_legacy_operation('legacy package name repair')
     installed_packages = [package.key for package in get_installed_distributions()]
     with session_scope() as session:
         for package in session.execute(select(Package).filter_by(active=True).with_for_update()).scalars():
@@ -536,6 +547,7 @@ def fix_names():
 
 
 def install_package(package, start_time=None):
+    reject_legacy_operation('legacy package install')
     if start_time is None:
         start_time = time.time()
     invalidate_installed_distributions_cache()
@@ -616,6 +628,7 @@ def install_package(package, start_time=None):
 
 
 def uninstall_package(package, start_time=None):
+    reject_legacy_operation('legacy package uninstall')
     if start_time is None:
         start_time = time.time()
     invalidate_installed_distributions_cache()
@@ -672,6 +685,7 @@ def get_installed_distributions(start_time=None):
 
 
 def main():
+    reject_legacy_operation('legacy update')
     start_time = time.time()
     # app.config['SQLALCHEMY_DATABASE_URI'] = docassemble.webapp.database.alchemy_connection_string()
     clear_invalid_package(start_time=start_time)

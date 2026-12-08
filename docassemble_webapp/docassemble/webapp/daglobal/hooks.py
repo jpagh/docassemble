@@ -39,24 +39,42 @@ def manage_global_objects(mode, kwargs):
                 ids_to_delete.extend(keys_in_use[new_key])
         for the_id in ids_to_delete:
             db.session.execute(delete(GlobalObjectStorage).filter_by(id=the_id))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 1:
         temp_user_id = kwargs['temp_user_id']
         db.session.execute(delete(GlobalObjectStorage).where(GlobalObjectStorage.temp_user_id == temp_user_id))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
         db.session.execute(delete(GlobalObjectStorage).where(or_(GlobalObjectStorage.key.like('da:userid:t' + str(temp_user_id) + ':%'), GlobalObjectStorage.key.like('da:daglobal:userid:t' + str(temp_user_id) + ':%'))).execution_options(synchronize_session=False))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 2:
         user_id = kwargs['user_id']
         db.session.execute(delete(GlobalObjectStorage).where(GlobalObjectStorage.user_id == user_id))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
         db.session.execute(delete(GlobalObjectStorage).where(or_(GlobalObjectStorage.key.like('da:userid:' + str(user_id) + ':%'), GlobalObjectStorage.key.like('da:daglobal:userid:' + str(user_id) + ':%'))).execution_options(synchronize_session=False))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 3:
         key = kwargs['key']
         filename = kwargs['filename']
         db.session.execute(delete(GlobalObjectStorage).where(or_(GlobalObjectStorage.key.like('da:uid:' + key + ':i:' + filename + ':%'), GlobalObjectStorage.key.like('da:daglobal:uid:' + key + ':i:' + filename + ':%'))).execution_options(synchronize_session=False))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 6:
         key = kwargs['key']
         filename = kwargs['filename']
@@ -67,7 +85,10 @@ def manage_global_objects(mode, kwargs):
                 object_entry.value = encrypt_object(decrypt_object(object_entry.value, oldsecret), newsecret)
             except:
                 pass
-        db.session.commit()
+        if kwargs.get('transaction_owned', False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 7:
         user_id = kwargs['user_id']
         oldsecret = kwargs['oldsecret']
@@ -77,4 +98,7 @@ def manage_global_objects(mode, kwargs):
                 object_entry.value = encrypt_object(decrypt_object(object_entry.value, oldsecret), newsecret)
             except BaseException as err:
                 logmessage("Failure to change encryption of object " + str(object_entry.key) + ": " + str(err))
-        db.session.commit()
+        if kwargs.get('transaction_owned', False):
+            db.session.flush()
+        else:
+            db.session.commit()

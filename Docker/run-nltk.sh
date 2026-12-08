@@ -1,4 +1,5 @@
 #!/bin/bash
+source "$(dirname "${BASH_SOURCE[0]}")/managed-consumer.sh" nltk || exit 75
 
 export DA_ROOT="${DA_ROOT:-/usr/share/docassemble}"
 

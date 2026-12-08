@@ -59,6 +59,10 @@ def init_app(app):
 
     @app.errorhandler(Exception)
     def server_error(the_error):
+        from docassemble.webapp.packages.playground_overlay_runtime import load_error
+        overlay_response = load_error(the_error)
+        if overlay_response is not None:
+            return overlay_response
         setup_translation()
         if hasattr(the_error, 'interview') and the_error.interview.debug and hasattr(the_error, 'interview_status'):
             the_history = get_history(the_error.interview, the_error.interview_status)

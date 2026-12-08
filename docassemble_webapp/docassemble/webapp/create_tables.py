@@ -1,4 +1,9 @@
 # pylint: disable=wrong-import-position
+from docassemble.base.managed import managed_installation, reject_legacy_operation
+
+if __name__ == '__main__':
+    reject_legacy_operation('direct schema initialization CLI')
+
 # restart.py runs this through subprocess
 # initialize.sh runs this.
 # so it should not load Flask
@@ -47,6 +52,7 @@ from docassemble.webapp.ml.models import MachineLearning
 from docassemble.webapp.monitor.models import ChatLog
 from docassemble.webapp.packages.models import Package, Install, PackageAuth
 from docassemble.webapp.update import add_dependencies
+from docassemble.webapp.users.managed import lock_authority
 from docassemble.webapp.users.models import (
     UserAuthModel,
     UserModel,
@@ -81,6 +87,8 @@ def get_flask_app():
 
 
 def get_role(session, name, result=None):
+    if managed_installation():
+        lock_authority(session.connection(), dbtableprefix)
     if result is None:
         result = {}
     the_role = session.execute(select(Role).filter_by(name=name)).scalar()
@@ -94,6 +102,9 @@ def get_role(session, name, result=None):
 
 
 def get_user(session, role, defaults, result=None):
+    if managed_installation():
+        lock_authority(session.connection(), dbtableprefix)
+        session.refresh(role)
     if result is None:
         result = {}
     the_user = session.execute(select(UserModel).filter_by(nickname=defaults['nickname'])).scalar()
@@ -191,6 +202,11 @@ def populate_tables(start_time=None):
     cron_defaults = daconfig.get('default cron account', {'nickname': 'cron', 'email': 'cron@admin.com', 'first_name': 'Cron', 'last_name': 'User'})
     cron_defaults['active'] = False
     with session_scope() as session:
+        if managed_installation():
+            # One transaction for default roles, accounts and role repair. API
+            # key setup below is post-commit and retains its own external lock.
+            lock_authority(session.connection(), dbtableprefix)
+            session.expire_all()
         user_role = get_role(session, 'user', result=result)
         admin_role = get_role(session, 'admin', result=result)
         cron_role = get_role(session, 'cron', result=result)
@@ -201,7 +217,7 @@ def populate_tables(start_time=None):
         if daconfig.get('fix user roles', False):
             logmessage("create_tables.populate_tables: fixing user roles after " + str(time.time() - start_time) + " seconds.")
             to_fix = []
-            for user in session.execute(select(UserModel).options(joinedload(UserModel.roles))).scalars():
+            for user in session.execute(select(UserModel).options(joinedload(UserModel.roles))).unique().scalars():
                 if len(user.roles) == 0:
                     to_fix.append(user)
             if len(to_fix) > 0:
@@ -222,6 +238,11 @@ def populate_tables(start_time=None):
         api_result = add_specific_api_key('default', admin_defaults['api key'], admin_id, daconfig.get('secretkey', '38ihfiFehfoU34mcq_4clirglw3g4o87'))
         if api_result:
             logmessage("create_tables.populate_tables: added API key")
+    if managed_installation():
+        # Schema/account initialization is not package-intent discovery. The
+        # managed executor already selected and verified the frozen bundle.
+        logmessage('create_tables.populate_tables: managed package discovery/source rewriting skipped')
+        return
     with session_scope() as session:
         logmessage("create_tables.populate_tables: calling add_dependencies after " + str(time.time() - start_time) + " seconds.")
         add_dependencies(session, admin_id, start_time=start_time)

@@ -31,7 +31,10 @@ def manage_tts_objects(mode, kwargs):
         else:
             new_entry = SpeakList(filename=kwargs['yaml_filename'], key=kwargs['user_code'], phrase=kwargs['the_phrase'], question=kwargs['interview_status'].question.number, digest=kwargs['the_hash'], type=kwargs['question_type'], language=kwargs['the_language'], dialect=kwargs['the_dialect'], encrypted=kwargs['encrypted'], voice=kwargs['the_voice'])
             db.session.add(new_entry)
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     if mode == 1:
         files_to_delete = []
         user_code = kwargs['user_code']
@@ -40,11 +43,17 @@ def manage_tts_objects(mode, kwargs):
             if speaklist.upload is not None:
                 files_to_delete.append(speaklist.upload)
         db.session.execute(delete(SpeakList).filter_by(key=user_code, filename=filename))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
         for upload in db.session.execute(select(Uploads).filter_by(key=user_code, yamlfile=filename, persistent=False)).scalars():
             files_to_delete.append(upload.indexno)
         db.session.execute(delete(Uploads).filter_by(key=user_code, yamlfile=filename, persistent=False))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     if mode == 2:
         user_code = kwargs['user_code']
         filename = kwargs['filename']
@@ -53,7 +62,10 @@ def manage_tts_objects(mode, kwargs):
             phrase = decrypt_phrase(record.phrase, secret)
             record.phrase = pack_phrase(phrase)
             record.encrypted = False
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     if mode == 3:
         user_code = kwargs['user_code']
         filename = kwargs['filename']
@@ -62,7 +74,10 @@ def manage_tts_objects(mode, kwargs):
             phrase = unpack_phrase(record.phrase)
             record.phrase = encrypt_phrase(phrase, secret)
             record.encrypted = True
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     if mode == 4:
         user_code = kwargs['user_code']
         filename = kwargs['filename']
@@ -74,4 +89,7 @@ def manage_tts_objects(mode, kwargs):
                 record.phrase = encrypt_phrase(phrase, newsecret)
             except:
                 pass
-        db.session.commit()
+        if kwargs.get('transaction_owned', False):
+            db.session.flush()
+        else:
+            db.session.commit()

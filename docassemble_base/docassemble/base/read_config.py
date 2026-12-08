@@ -1,3 +1,8 @@
+from docassemble.base.managed import reject_legacy_operation
+
+if __name__ == '__main__':
+    reject_legacy_operation('direct runtime-config CLI')
+
 import sys
 import os
 import re

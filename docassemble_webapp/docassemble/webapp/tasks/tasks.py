@@ -14,6 +14,7 @@ import apiclient
 # import oauth2client.client
 from flask_login import login_user
 from docassemble.base.error import DAError
+from docassemble.base.managed import reject_legacy_operation
 from docassemble.base.language.words import word
 from docassemble.base.language.language import comma_and_list
 from docassemble.base.functions import set_uid
@@ -872,6 +873,7 @@ def make_png_for_pdf(doc, prefix, resolution, user_code, pdf_to_png, page=None):
 
 @celery_app.task(name='tasks.reset_server')
 def reset_server(result, run_create=None):
+    reject_legacy_operation('queued legacy server reset')
     logmessage("reset_server in worker: starting with run_create " + repr(run_create))
     if hasattr(result, 'ok') and not result.ok:
         logmessage("reset_server in worker: not resetting because result did not succeed.")
@@ -906,6 +908,7 @@ def reset_server(result, run_create=None):
 
 @celery_app.task(name='tasks.update_packages')
 def update_packages(restart=True):
+    reject_legacy_operation('queued legacy package update')
     start_time = time.time()
     logmessage("update_packages in worker: starting")
     # worker_controller.initialize()

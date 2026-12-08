@@ -1,4 +1,5 @@
 #!/bin/bash
+source "$(dirname "${BASH_SOURCE[0]}")/managed-consumer.sh" celery || exit 75
 
 umask 002
 

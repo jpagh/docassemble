@@ -532,24 +532,28 @@ def publish_package(pkgname, info, author_info, current_project='default'):
     return (had_error, output)
 
 
-def make_package_zip(pkgname, info, author_info, tz_name, current_project='default'):
-    directory = make_package_dir(pkgname, info, author_info, current_project=current_project)
-    trimlength = len(directory) + 1
-    packagedir = os.path.join(directory, 'docassemble-' + str(pkgname))
-    temp_zip = tempfile.NamedTemporaryFile(suffix=".zip")
-    zf = zipfile.ZipFile(temp_zip, compression=zipfile.ZIP_DEFLATED, mode='w')
-    the_timezone = zoneinfo.ZoneInfo(tz_name)
-    for root, dirs, files in os.walk(packagedir):  # pylint: disable=unused-variable
-        for file in files:
-            thefilename = os.path.join(root, file)
-            zinfo = zipfile.ZipInfo(thefilename[trimlength:], date_time=datetime.datetime.fromtimestamp(os.path.getmtime(thefilename), tz=datetime.timezone.utc).replace(tzinfo=datetime.timezone.utc).astimezone(the_timezone).timetuple())
-            zinfo.compress_type = zipfile.ZIP_DEFLATED
-            zinfo.external_attr = 0o644 << 16
-            with open(thefilename, 'rb') as fp:
-                zf.writestr(zinfo, fp.read())
-    zf.close()
-    shutil.rmtree(directory)
-    return temp_zip
+def make_package_zip(pkgname, info, author_info, tz_name, current_project='default', *, strict=False, scratch_directory=None, source_areas=None):
+    with tempfile.TemporaryDirectory(prefix='SavedFile', dir=scratch_directory) as directory:
+        make_package_dir(pkgname, info, author_info, directory=directory,
+                         current_project=current_project, strict=strict, source_areas=source_areas)
+        trimlength = len(directory) + 1
+        packagedir = os.path.join(directory, 'docassemble-' + str(pkgname))
+        temp_zip = tempfile.NamedTemporaryFile(suffix=".zip", dir=scratch_directory)
+        try:
+            with zipfile.ZipFile(temp_zip, compression=zipfile.ZIP_DEFLATED, mode='w') as zf:
+                the_timezone = zoneinfo.ZoneInfo(tz_name)
+                for root, dirs, files in os.walk(packagedir):  # pylint: disable=unused-variable
+                    for file in files:
+                        thefilename = os.path.join(root, file)
+                        zinfo = zipfile.ZipInfo(thefilename[trimlength:], date_time=datetime.datetime.fromtimestamp(os.path.getmtime(thefilename), tz=datetime.timezone.utc).astimezone(the_timezone).timetuple())
+                        zinfo.compress_type = zipfile.ZIP_DEFLATED
+                        zinfo.external_attr = 0o644 << 16
+                        with open(thefilename, 'rb') as fp:
+                            zf.writestr(zinfo, fp.read())
+            return temp_zip
+        except BaseException:
+            temp_zip.close()
+            raise
 
 
 def get_package_identifier(package_name):
@@ -587,11 +591,34 @@ def get_package_identifier(package_name):
     return ''
 
 
-def make_package_dir(pkgname, info, author_info, directory=None, current_project='default'):
+def make_package_dir(pkgname, info, author_info, directory=None, current_project='default', *, strict=False, source_areas=None):
+    if strict:
+        from packaging.requirements import Requirement
+        def validate_requirement(declaration):
+            requirement = Requirement(declaration)
+            if requirement.url:
+                raise ValueError('Direct requirements are unsupported in strict generation')
+        validate_requirement('docassemble.' + pkgname)
+        if not isinstance(info['dependencies'], list):
+            raise ValueError('Playground dependencies must be a list of requirements')
+        # Preserve declarations, including constraints/extras/markers. Never infer
+        # them from installed packages or silently drop unknown distributions.
+        dependencies_list = list(info['dependencies'])
+        for declaration in dependencies_list:
+            validate_requirement(declaration)
+        info = dict(info, version=str(version.Version(info.get('version', '0.0.1'))))
+    else:
+        dependencies_list = [y for y in map(get_package_identifier, sorted(info['dependencies'])) if y != ""]
+    if strict:
+        for field in ('interview_files', 'template_files', 'module_files', 'static_files', 'sources_files'):
+            for filename in info[field]:
+                if (not isinstance(filename, str) or os.path.basename(filename) != filename or
+                        filename in ('.', '..')):
+                    raise ValueError('Unsafe Playground source filename')
     area = {}
     for sec in ['playground', 'playgroundtemplate', 'playgroundstatic', 'playgroundsources', 'playgroundmodules']:
-        area[sec] = SavedFile(author_info['id'], fix=True, section=sec)
-    dependencies_list = [y for y in map(get_package_identifier, sorted(info['dependencies'])) if y != ""]
+        area[sec] = (source_areas[sec] if source_areas is not None else
+                     SavedFile(author_info['id'], fix=True, section=sec))
     dependencies = ", ".join(map(repr, dependencies_list))
     licensetext = str(info['license'])
     if re.search(r'MIT', licensetext):
@@ -757,40 +784,50 @@ machine learning training files, and other sources of data.
         os.makedirs(staticdir, exist_ok=True)
     if not os.path.isdir(sourcesdir):
         os.makedirs(sourcesdir, exist_ok=True)
-    dir_questions = directory_for(area['playground'], current_project)
-    dir_template = directory_for(area['playgroundtemplate'], current_project)
-    dir_modules = directory_for(area['playgroundmodules'], current_project)
-    dir_static = directory_for(area['playgroundstatic'], current_project)
-    dir_sources = directory_for(area['playgroundsources'], current_project)
+    dir_questions = directory_for(area['playground'], 'default' if source_areas is not None else current_project)
+    dir_template = directory_for(area['playgroundtemplate'], 'default' if source_areas is not None else current_project)
+    dir_modules = directory_for(area['playgroundmodules'], 'default' if source_areas is not None else current_project)
+    dir_static = directory_for(area['playgroundstatic'], 'default' if source_areas is not None else current_project)
+    dir_sources = directory_for(area['playgroundsources'], 'default' if source_areas is not None else current_project)
     for the_file in info['interview_files']:
         orig_file = os.path.join(dir_questions, the_file)
         if os.path.exists(orig_file):
             shutil.copy2(orig_file, os.path.join(questionsdir, the_file))
         else:
+            if strict:
+                raise ValueError('Playground package file unavailable')
             logmessage("failure on " + orig_file)
     for the_file in info['template_files']:
         orig_file = os.path.join(dir_template, the_file)
         if os.path.exists(orig_file):
             shutil.copy2(orig_file, os.path.join(templatesdir, the_file))
         else:
+            if strict:
+                raise ValueError('Playground package file unavailable')
             logmessage("failure on " + orig_file)
     for the_file in info['module_files']:
         orig_file = os.path.join(dir_modules, the_file)
         if os.path.exists(orig_file):
             shutil.copy2(orig_file, os.path.join(maindir, the_file))
         else:
+            if strict:
+                raise ValueError('Playground package file unavailable')
             logmessage("failure on " + orig_file)
     for the_file in info['static_files']:
         orig_file = os.path.join(dir_static, the_file)
         if os.path.exists(orig_file):
             shutil.copy2(orig_file, os.path.join(staticdir, the_file))
         else:
+            if strict:
+                raise ValueError('Playground package file unavailable')
             logmessage("failure on " + orig_file)
     for the_file in info['sources_files']:
         orig_file = os.path.join(dir_sources, the_file)
         if os.path.exists(orig_file):
             shutil.copy2(orig_file, os.path.join(sourcesdir, the_file))
         else:
+            if strict:
+                raise ValueError('Playground package file unavailable')
             logmessage("failure on " + orig_file)
     if not using_default['gitignore'] or not os.path.isfile(os.path.join(packagedir, '.gitignore')):
         with open(os.path.join(packagedir, '.gitignore'), 'w', encoding='utf-8') as the_file:
@@ -812,6 +849,17 @@ machine learning training files, and other sources of data.
     with open(os.path.join(packagedir, 'MANIFEST.in'), 'w', encoding='utf-8') as the_file:
         the_file.write(manifestin)
     os.utime(os.path.join(packagedir, 'MANIFEST.in'), (info['modtime'], info['modtime']))
+    if strict:
+        from email.message import Message
+        metadata = Message()
+        metadata['Metadata-Version'] = '2.2'
+        metadata['Name'] = package_data['project']['name']
+        metadata['Version'] = package_data['project']['version']
+        for declaration in dependencies_list:
+            metadata['Requires-Dist'] = declaration
+        with open(os.path.join(packagedir, 'PKG-INFO'), 'w', encoding='utf-8') as the_file:
+            the_file.write(str(metadata))
+        os.utime(os.path.join(packagedir, 'PKG-INFO'), (info['modtime'], info['modtime']))
     with open(os.path.join(packagedir, 'pyproject.toml'), 'w', encoding='utf-8') as the_file:
         the_file.write(pyprojecttoml)
     os.utime(os.path.join(packagedir, 'pyproject.toml'), (info['modtime'], info['modtime']))

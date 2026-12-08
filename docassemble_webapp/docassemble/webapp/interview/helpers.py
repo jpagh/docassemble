@@ -1,3 +1,4 @@
+from functools import partial
 import zoneinfo
 import copy
 import datetime
@@ -12,6 +13,11 @@ from flask import request, make_response, session, current_app
 from flask_login import current_user
 from flask_wtf.csrf import generate_csrf
 from sqlalchemy import or_, update, delete, select, not_, and_
+from docassemble.base.managed import managed_installation
+from docassemble.base.managed_records import preparation_tables
+from docassemble.webapp.database import dbtableprefix
+from docassemble.webapp.users.managed import lock_authority
+from docassemble.webapp.users.managed_effects import sql_hook, run_effects
 from docassemble.base import DA
 from docassemble.base.error import DAErrorMissingVariable, DAException
 from docassemble.base.functions import get_message_log, serializable_dict, dict_as_json
@@ -89,17 +95,22 @@ from .config import main_page_parts, page_parts
 from .models import UserDict, UserDictKeys
 from .user_dict import fetch_user_dict, fetch_previous_user_dict
 
-def sub_temp_user_dict_key(temp_user_id, user_id):
+def sub_temp_user_dict_key(temp_user_id, user_id, effects=None):
     temp_interviews = []
     for record in db.session.execute(select(UserDictKeys).filter_by(temp_user_id=temp_user_id).with_for_update()).scalars():
         record.temp_user_id = None
         record.user_id = user_id
         temp_interviews.append((record.filename, record.key))
-    db.session.commit()
+    if effects is None:
+        db.session.commit()
+    else:
+        db.session.flush()
     return temp_interviews
 
 
-def sub_temp_other(user):
+def sub_temp_other(user, effects=None, newsecret=None):
+    chat = manage_chat_logs if effects is None else partial(sql_hook, 'manage_chat_logs', effects=effects)
+    objects = manage_global_objects if effects is None else partial(sql_hook, 'manage_global_objects', effects=effects)
     if 'tempuser' in session:
         device_id = request.cookies.get('ds', None)
         if device_id is None:
@@ -111,14 +122,18 @@ def sub_temp_other(user):
             role_list = ['user']
         the_current_info = {'user': {'email': user.email, 'roles': role_list, 'the_user_id': user.id, 'theid': user.id, 'firstname': user.first_name, 'lastname': user.last_name, 'nickname': user.nickname, 'country': user.country, 'subdivisionfirst': user.subdivisionfirst, 'subdivisionsecond': user.subdivisionsecond, 'subdivisionthird': user.subdivisionthird, 'organization': user.organization, 'timezone': user.timezone, 'language': user.language, 'location': None, 'session_uid': 'admin', 'device_id': device_id}, 'session': None, 'secret': None, 'yaml_filename': None, 'url': url, 'url_root': url_root, 'encrypted': False, 'action': None, 'interface': 'web', 'arguments': {}}
         this_thread.current_info = the_current_info
-        manage_chat_logs(0, temp_user_id=session['tempuser'], new_user_id=user.id)
-        manage_global_objects(0, temp_user_id=session['tempuser'], new_user_id=user.id, oldsecret=str(request.cookies.get('secret', None)), newsecret=session.get('newsecret', None))
+        chat(0, temp_user_id=session['tempuser'], new_user_id=user.id)
+        objects(0, temp_user_id=session['tempuser'], new_user_id=user.id, oldsecret=str(request.cookies.get('secret', None)), newsecret=newsecret if effects is not None else session.get('newsecret', None))
         db.session.execute(update(UploadsUserAuth).where(UploadsUserAuth.temp_user_id == int(session['tempuser'])).values(user_id=user.id, temp_user_id=None))
-        db.session.commit()
-        del session['tempuser']
+        if effects is None:
+            db.session.commit()
+            del session['tempuser']
+        else:
+            db.session.flush()
+            effects.append(partial(session.pop, 'tempuser', None))
 
 
-def save_user_dict_key(session_id, filename, priors=False, user=None):
+def save_user_dict_key(session_id, filename, priors=False, user=None, effects=None):
     if user is not None:
         user_id = user.id
         is_auth = True
@@ -151,7 +166,10 @@ def save_user_dict_key(session_id, filename, priors=False, user=None):
         else:
             new_record = UserDictKeys(key=session_id, filename=filename_to_save, temp_user_id=user_id)
         db.session.add(new_record)
-        db.session.commit()
+        if effects is None:
+            db.session.commit()
+        else:
+            db.session.flush()
 
 
 def save_user_dict(user_code, user_dict, filename, secret=None, changed=False, encrypt=True, manual_user_id=None, steps=None, max_indexno=None):
@@ -241,7 +259,16 @@ def advance_progress(user_dict, interview):
         user_dict['_internal']['progress'] += multiplier*(100-user_dict['_internal']['progress'])
 
 
-def delete_temp_user_data(temp_user_id, r):
+def delete_temp_user_data(temp_user_id, r, effects=None):
+    if effects is not None:
+        db.session.execute(delete(UserDictKeys).where(UserDictKeys.temp_user_id == temp_user_id))
+        db.session.execute(delete(UploadsUserAuth).where(UploadsUserAuth.temp_user_id == temp_user_id))
+        sql_hook('manage_chat_logs', 1, effects, temp_user_id=temp_user_id)
+        sql_hook('manage_global_objects', 1, effects, temp_user_id=temp_user_id)
+        sql_hook('manage_email_server_objects', 0, effects, temp_user_id=temp_user_id)
+        db.session.flush()
+        effects.append(partial(clear_temp_user_redis, temp_user_id, r))
+        return
     db.session.execute(delete(UserDictKeys).where(UserDictKeys.temp_user_id == temp_user_id))
     db.session.commit()
     db.session.execute(delete(UploadsUserAuth).where(UploadsUserAuth.temp_user_id == temp_user_id))
@@ -258,7 +285,32 @@ def delete_temp_user_data(temp_user_id, r):
         r.delete(key)
 
 
+def clear_temp_user_redis(temp_user_id, r):
+    for pattern in ('*userid:t' + str(temp_user_id), '*userid:t' + str(temp_user_id) + ':*'):
+        for key in r.keys(pattern):
+            r.delete(key)
+
+
+def delete_managed_account(user_id, temp_user_id, delete_shared, r, r_user):
+    """Enclosing deletion owns all built-in SQL before captured cleanup runs."""
+    lock_authority(db.session.connection(), dbtableprefix)
+    db.session.expire_all()
+    effects = []
+    user_interviews(user_id=user_id, temp_user_id=temp_user_id, secret=None,
+                    exclude_invalid=False, action='delete_all', delete_shared=delete_shared,
+                    admin=True, minimal=True, effects=effects)
+    if user_id is not None:
+        finish = delete_managed_user_data(user_id, r, r_user, effects=effects)
+    else:
+        delete_temp_user_data(temp_user_id, r, effects=effects)
+        finish = partial(run_effects, effects)
+    db.session.commit()
+    finish()
+
+
 def delete_user_data(user_id, r, r_user):
+    if managed_installation():
+        return delete_managed_user_data(user_id, r, r_user)
     db.session.execute(delete(UserDict).where(UserDict.user_id == user_id))
     db.session.commit()
     db.session.execute(delete(UserDictKeys).where(UserDictKeys.user_id == user_id))
@@ -316,8 +368,92 @@ def delete_user_data(user_id, r, r_user):
         r_user.delete(key)
 
 
+def delete_managed_user_data(user_id, r, r_user, effects=None):
+    """Commit revocation first; cleanup cannot roll back grants or published intent.
+
+    Pending survives crashes; existing cleanup records reject duplicate execution.
+    Hook/file/Redis errors persist only a fixed code, never exception text or the
+    removed email. Cleanup is not SQL-atomic.
+    """
+    owns_commit = effects is None
+    if owns_commit:
+        effects = []
+    cleanup = preparation_tables(dbtableprefix)['account_cleanup']
+    try:
+        lock_authority(db.session.connection(), dbtableprefix)
+        if owns_commit:
+            db.session.expire_all()
+        if db.session.execute(select(cleanup.c.user_id).where(cleanup.c.user_id == user_id)).first() is not None:
+            raise DAException('Account deletion already recorded; duplicate cleanup is not supported.')
+        for model in (UserDict, UserDictKeys, UploadsUserAuth, UserRoles):
+            db.session.execute(delete(model).where(model.user_id == user_id))
+        db.session.execute(update(PackageAuth).where(PackageAuth.user_id == user_id).values(user_id=1))
+        identities = preparation_tables(dbtableprefix)['package_identity']
+        db.session.execute(update(identities).where(identities.c.owner_id == str(user_id)).values(owner_id='1'))
+        for user_auth in db.session.execute(select(UserAuthModel).filter_by(user_id=user_id).with_for_update()).scalars():
+            user_auth.password = ''
+            user_auth.reset_password_token = ''
+        old_email = None
+        for user_object in db.session.execute(select(UserModel).filter_by(id=user_id)).scalars():
+            old_email = user_object.email
+            user_object.active = False
+            user_object.first_name = ''
+            user_object.last_name = ''
+            user_object.nickname = ''
+            user_object.email = None
+            user_object.country = ''
+            user_object.subdivisionfirst = ''
+            user_object.subdivisionsecond = ''
+            user_object.subdivisionthird = ''
+            user_object.organization = ''
+            user_object.timezone = None
+            user_object.language = None
+            user_object.pypi_username = None
+            user_object.pypi_password = None
+            user_object.otp_secret = None
+            user_object.confirmed_at = None
+            user_object.last_login = None
+            user_object.social_id = 'disabled$' + str(user_id)
+        db.session.execute(cleanup.insert().values(user_id=user_id, state='pending'))
+        sql_hook('manage_chat_logs', 2, effects, user_id=user_id)
+        sql_hook('manage_global_objects', 2, effects, user_id=user_id)
+        sql_hook('manage_email_server_objects', 1, effects, user_id=user_id)
+        if owns_commit:
+            db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+    finish = partial(finish_managed_user_cleanup, user_id, old_email, r, r_user, effects)
+    if owns_commit:
+        finish()
+        return None
+    return finish
+
+
+def finish_managed_user_cleanup(user_id, old_email, r, r_user, effects):
+    cleanup = preparation_tables(dbtableprefix)['account_cleanup']
+    try:
+        run_effects(effects)
+        for section in ('playground', 'playgroundmodules', 'playgroundpackages', 'playgroundsources', 'playgroundstatic', 'playgroundtemplate'):
+            SavedFile(user_id, section=section).delete()
+        for pattern in ('*userid:' + str(user_id), '*userid:' + str(user_id) + ':*'):
+            for key in r.keys(pattern):
+                r.delete(key)
+        for key in r_user.keys('*:user:' + str(old_email)):
+            r_user.delete(key)
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.execute(update(cleanup).where(cleanup.c.user_id == user_id).values(state='complete', error=None))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.execute(update(cleanup).where(cleanup.c.user_id == user_id).values(state='failed', error='account cleanup failed'))
+        db.session.commit()
+        raise DAException('Account deactivated; account cleanup failed.') from None
+
+
 # @elapsed('reset_user_dict')
-def reset_user_dict(user_code, filename, user_id=None, temp_user_id=None, force=False):
+def reset_user_dict(user_code, filename, user_id=None, temp_user_id=None, force=False, effects=None):
     # logmessage("reset_user_dict called with " + str(user_code) + " and " + str(filename) + " and " + str(user_id) + " and " + str(temp_user_id) + " and " + str(force))
     user_type = ''
     if force:
@@ -338,14 +474,20 @@ def reset_user_dict(user_code, filename, user_id=None, temp_user_id=None, force=
             the_user_id = temp_user_id
     if the_user_id is None:
         db.session.execute(delete(UserDictKeys).filter_by(key=user_code, filename=filename))
-        db.session.commit()
+        if effects is None:
+            db.session.commit()
+        else:
+            db.session.flush()
         do_delete = True
     else:
         if user_type == 'user':
             db.session.execute(delete(UserDictKeys).filter_by(key=user_code, filename=filename, user_id=the_user_id))
         else:
             db.session.execute(delete(UserDictKeys).filter_by(key=user_code, filename=filename, temp_user_id=the_user_id))
-        db.session.commit()
+        if effects is None:
+            db.session.commit()
+        else:
+            db.session.flush()
         existing_user_dict_key = db.session.execute(select(UserDictKeys).filter_by(key=user_code, filename=filename)).scalar()
         do_delete = not bool(existing_user_dict_key)
     if not force:
@@ -369,14 +511,26 @@ def reset_user_dict(user_code, filename, user_id=None, temp_user_id=None, force=
                         db.session.add(new_auth_record)
                         something_added = True
             if something_added:
-                db.session.commit()
+                if effects is None:
+                    db.session.commit()
+                else:
+                    db.session.flush()
     if do_delete:
         db.session.execute(delete(UserDict).filter_by(key=user_code, filename=filename))
-        db.session.commit()
-        manage_tts_objects(1, user_code=user_code, filename=filename)
-        manage_global_objects(3, key=user_code, filename=filename)
-        manage_chat_logs(3, key=user_code, filename=filename)
-        manage_email_server_objects(2, user_code=user_code, filename=filename)
+        if effects is None:
+            db.session.commit()
+        else:
+            db.session.flush()
+        if effects is None:
+            manage_tts_objects(1, user_code=user_code, filename=filename)
+            manage_global_objects(3, key=user_code, filename=filename)
+            manage_chat_logs(3, key=user_code, filename=filename)
+            manage_email_server_objects(2, user_code=user_code, filename=filename)
+        else:
+            sql_hook('manage_tts_objects', 1, effects, user_code=user_code, filename=filename)
+            sql_hook('manage_global_objects', 3, effects, key=user_code, filename=filename)
+            sql_hook('manage_chat_logs', 3, effects, key=user_code, filename=filename)
+            sql_hook('manage_email_server_objects', 2, effects, user_code=user_code, filename=filename)
         # server.delete_answer_json(user_code, filename, delete_all=True)
 
 
@@ -419,7 +573,17 @@ def encrypt_session(secret, user_code=None, filename=None):
     manage_chat_logs(5, key=user_code, filename=filename, secret=secret)
 
 
-def substitute_secret(oldsecret, newsecret, user=None, to_convert=None):
+def substitute_secret(oldsecret, newsecret, user=None, to_convert=None, effects=None):
+    managed_write = managed_installation()
+    owns_commit = managed_write and effects is None
+    if managed_write:
+        lock_authority(db.session.connection(), dbtableprefix)
+        if owns_commit:
+            db.session.expire_all()
+            effects = []
+    objects = manage_global_objects if not managed_write else partial(sql_hook, 'manage_global_objects', effects=effects)
+    tts = manage_tts_objects if not managed_write else partial(sql_hook, 'manage_tts_objects', effects=effects)
+    chat = manage_chat_logs if not managed_write else partial(sql_hook, 'manage_chat_logs', effects=effects)
     if user is None:
         user = current_user
     device_id = request.cookies.get('ds', None)
@@ -431,16 +595,23 @@ def substitute_secret(oldsecret, newsecret, user=None, to_convert=None):
     # logmessage("substitute_secret: " + repr(oldsecret) + " and " + repr(newsecret) + " and temp_user is " + repr(temp_user))
     if oldsecret in ('None', newsecret):
         # logmessage("substitute_secret: returning new secret without doing anything")
+        if owns_commit:
+            db.session.commit()
+            run_effects(effects)
         return newsecret
     # logmessage("substitute_secret: continuing")
     if temp_user is not None:
         temp_user_info = {'email': None, 'the_user_id': 't' + str(temp_user), 'theid': temp_user, 'roles': []}
         the_current_info['user'] = temp_user_info
-        manage_global_objects(7, user_id=user.id, oldsecret=oldsecret, newsecret=newsecret)
+        objects(7, user_id=user.id, oldsecret=oldsecret, newsecret=newsecret)
     if to_convert is None:
         to_do = set()
         if 'i' in session and 'uid' in session:  # TEMPORARY
-            get_session(session['i'])
+            if managed_write:
+                to_do.add((session['i'], session['uid']))
+                effects.append(partial(get_session, session['i']))
+            else:
+                get_session(session['i'])
         if 'sessions' in session:
             for filename, info in session['sessions'].items():
                 to_do.add((filename, info['uid']))
@@ -456,8 +627,8 @@ def substitute_secret(oldsecret, newsecret, user=None, to_convert=None):
         the_current_info['encrypted'] = True
         # obtain_lock(user_code, filename)
         # logmessage("substitute_secret: filename is " + str(filename) + " and key is " + str(user_code))
-        manage_tts_objects(4, user_code=user_code, filename=filename, oldsecret=oldsecret, newsecret=newsecret)
-        manage_global_objects(6, key=user_code, filename=filename, oldsecret=oldsecret, newsecret=newsecret)
+        tts(4, user_code=user_code, filename=filename, oldsecret=oldsecret, newsecret=newsecret)
+        objects(6, key=user_code, filename=filename, oldsecret=oldsecret, newsecret=newsecret)
         for record in db.session.execute(select(UserDict).filter_by(key=user_code, filename=filename, encrypted=True).order_by(UserDict.indexno).with_for_update()).scalars():
             # logmessage("substitute_secret: record was encrypted")
             try:
@@ -476,7 +647,10 @@ def substitute_secret(oldsecret, newsecret, user=None, to_convert=None):
                 except:
                     pass
             record.dictionary = encrypt_dictionary(the_dict, newsecret)
-        db.session.commit()
+        if managed_write:
+            db.session.flush()
+        else:
+            db.session.commit()
         if temp_user:
             for record in db.session.execute(select(UserDict).filter_by(key=user_code, filename=filename, encrypted=False).order_by(UserDict.indexno).with_for_update()).scalars():
                 try:
@@ -494,10 +668,16 @@ def substitute_secret(oldsecret, newsecret, user=None, to_convert=None):
                 except:
                     pass
                 record.dictionary = pack_dictionary(the_dict)
-            db.session.commit()
-        manage_chat_logs(6, key=user_code, filename=filename, oldsecret=oldsecret, newsecret=newsecret)
+            if managed_write:
+                db.session.flush()
+            else:
+                db.session.commit()
+        chat(6, key=user_code, filename=filename, oldsecret=oldsecret, newsecret=newsecret)
         # release_lock(user_code, filename)
-    manage_global_objects(7, user_id=user.id, oldsecret=oldsecret, newsecret=newsecret)
+    objects(7, user_id=user.id, oldsecret=oldsecret, newsecret=newsecret)
+    if owns_commit:
+        db.session.commit()
+        run_effects(effects)
     return newsecret
 
 @hookimpl(specname='server_get_session_variables')
@@ -1381,7 +1561,7 @@ def user_interviews_filter(obj):
 def user_interviews_adapter(user_id, secret, exclude_invalid, action, filename, session, tag, include_dict, delete_shared, admin, start_id, temp_user_id, query, minimal):  # pylint: disable=redefined-outer-name
     return user_interviews(user_id=user_id, secret=secret, exclude_invalid=exclude_invalid, action=action, filename=filename, session=session, tag=tag, include_dict=include_dict, delete_shared=delete_shared, admin=admin, start_id=start_id, temp_user_id=temp_user_id, query=query, minimal=minimal)
 
-def user_interviews(user_id=None, secret=None, exclude_invalid=True, action=None, filename=None, session=None, tag=None, include_dict=True, delete_shared=False, admin=False, start_id=None, temp_user_id=None, query=None, minimal=False):  # pylint: disable=redefined-outer-name
+def user_interviews(user_id=None, secret=None, exclude_invalid=True, action=None, filename=None, session=None, tag=None, include_dict=True, delete_shared=False, admin=False, start_id=None, temp_user_id=None, query=None, minimal=False, effects=None):  # pylint: disable=redefined-outer-name
     # logmessage("user_interviews: user_id is " + str(user_id) + " and secret is " + str(secret))
     if minimal is False:
         if session is not None and user_id is None and temp_user_id is None and current_user.is_authenticated and not current_user.has_role_or_permission('admin', 'advocate', permissions=['access_sessions']):
@@ -1431,12 +1611,15 @@ def user_interviews(user_id=None, secret=None, exclude_invalid=True, action=None
         logmessage("Deleting " + str(len(sessions_to_delete)) + " interviews")
         if len(sessions_to_delete) > 0:
             for session_id, yaml_filename, the_user_id, the_temp_user_id in sessions_to_delete:
-                manual_checkout(manual_session_id=session_id, manual_filename=yaml_filename, user_id=the_user_id, delete_session=True, temp_user_id=the_temp_user_id)
-                # obtain_lock(session_id, yaml_filename)
-                if the_user_id is None or delete_shared:
-                    reset_user_dict(session_id, yaml_filename, user_id=the_user_id, temp_user_id=the_temp_user_id, force=True)
+                if effects is None:
+                    manual_checkout(manual_session_id=session_id, manual_filename=yaml_filename, user_id=the_user_id, delete_session=True, temp_user_id=the_temp_user_id)
                 else:
-                    reset_user_dict(session_id, yaml_filename, user_id=the_user_id, temp_user_id=the_temp_user_id)
+                    effects.append(partial(manual_checkout, manual_session_id=session_id, manual_filename=yaml_filename, user_id=the_user_id, delete_session=True, temp_user_id=the_temp_user_id))
+                # obtain_lock(session_id, yaml_filename)
+                if delete_shared or (the_user_id is None and (effects is None or the_temp_user_id is None)):
+                    reset_user_dict(session_id, yaml_filename, user_id=the_user_id, temp_user_id=the_temp_user_id, force=True, effects=effects)
+                else:
+                    reset_user_dict(session_id, yaml_filename, user_id=the_user_id, temp_user_id=the_temp_user_id, effects=effects)
                 # release_lock(session_id, yaml_filename)
         return len(sessions_to_delete)
     if action == 'delete':
@@ -1670,22 +1853,33 @@ def valid_date_key(x):
     return x['dict']['_internal']['starttime']
 
 
-def fix_secret(user=None, to_convert=None):
-    # logmessage("fix_secret starting")
+def fix_secret(user=None, to_convert=None, effects=None):
+    managed_write = managed_installation()
+    owns_commit = managed_write and effects is None
+    if owns_commit:
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
+        effects = []
     if user is None:
         user = current_user
+    newsecret = session.get('newsecret', None)
     password = str(request.form.get('password', request.form.get('new_password', None)))
     if password is not None:
         secret = str(request.cookies.get('secret', None))
         newsecret = pad_to_16(MD5Hash(data=password).hexdigest())
         if secret == 'None' or secret != newsecret:
-            # logmessage("fix_secret: calling substitute_secret with " + str(secret) + ' and ' + str(newsecret))
-            # logmessage("fix_secret: setting newsecret session")
-            session['newsecret'] = substitute_secret(str(secret), newsecret, user=user, to_convert=to_convert)
-        # else:
-        #     logmessage("fix_secret: secrets are the same")
+            if managed_write:
+                newsecret = substitute_secret(secret, newsecret, user=user, to_convert=to_convert, effects=effects)
+                effects.append(partial(session.__setitem__, 'newsecret', newsecret))
+            else:
+                session['newsecret'] = substitute_secret(secret, newsecret, user=user, to_convert=to_convert)
     else:
         logmessage("fix_secret: password not in request")
+    if owns_commit:
+        db.session.commit()
+        run_effects(effects)
+    if managed_write:
+        return newsecret
 
 
 def get_part(part, default=None):

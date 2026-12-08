@@ -8,6 +8,9 @@ from docassemble.webapp.config import DEFAULT_LANGUAGE, DEBUG, daconfig
 from docassemble.webapp.interview.helpers import get_part
 
 def init_app(app):
+    from docassemble.webapp.api.session import init_app as init_api_sessions
+    init_api_sessions(app)
+
     @app.template_filter('word')
     def word_filter(text):
         return word(str(text))
@@ -57,8 +60,6 @@ def init_app(app):
 
     @app.after_request
     def apply_security_headers(response):
-        if request.endpoint is not None and request.endpoint.startswith('api_'):
-            session.modified = False
         if app.config['SESSION_COOKIE_SECURE']:
             response.headers['Strict-Transport-Security'] = 'max-age=31536000'
         if 'embed' in g:

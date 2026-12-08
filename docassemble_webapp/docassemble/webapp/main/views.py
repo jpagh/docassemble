@@ -2,6 +2,7 @@ import json
 import importlib
 import os
 import re
+from docassemble.base.managed import managed_installation
 from pathlib import Path
 from urllib.parse import quote as urllibquote
 from user_agents import parse as ua_parse
@@ -33,6 +34,7 @@ from docassemble.webapp.config import (
 )
 from docassemble.webapp.daredis import r
 from docassemble.webapp.extensions import kv_session, csrf
+from docassemble.webapp.recovery import RECOVERY_MODE, read_status as read_recovery_status
 from docassemble.webapp.sessions import update_session
 from docassemble.webapp.translations import setup_translation
 from docassemble.webapp.utils.filenames import get_ext_and_mimetype
@@ -87,6 +89,8 @@ def run_temp():
 
 @main_bp.route("/user/post-sign-in", methods=['GET'])
 def post_sign_in():
+    if RECOVERY_MODE:
+        return redirect(url_for('recovery.page'))
     return redirect(url_for('admin.interview_list', from_login='1'))
 
 
@@ -100,15 +104,35 @@ def cleanup_sessions():
 def health_status():
     ok = True
     if request.args.get('ready', False):
-        if not os.path.isfile(READY_FILE):
+        if RECOVERY_MODE or not os.path.isfile(READY_FILE):
             ok = False
-    return jsonify({'ok': ok, 'server_start_time': START_TIME, 'version': da_version})
+    payload = {'ok': ok, 'server_start_time': START_TIME, 'version': da_version}
+    if RECOVERY_MODE:
+        recovery_status = read_recovery_status()
+        payload.update({
+            'recovery': True,
+            'normal_ready': False,
+            'recovery_available': bool(recovery_status.get('recovery_available')),
+            'desired_revision': recovery_status.get('desired_revision'),
+            'applied_revision': recovery_status.get('applied_revision'),
+            'journal_phase': recovery_status.get('journal_phase'),
+            'recovery_attempt': recovery_status.get('recovery_attempt'),
+        })
+    elif os.environ.get('DA_UV_MANAGED') == 'true':
+        managed_status = read_recovery_status()
+        payload.update({
+            'normal_ready': os.path.isfile(READY_FILE) and managed_status.get('normal_ready') is True,
+            'desired_revision': managed_status.get('desired_revision'),
+            'applied_revision': managed_status.get('applied_revision'),
+            'journal_phase': managed_status.get('journal_phase'),
+        })
+    return jsonify(payload)
 
 
 @main_bp.route("/health_check", methods=['GET'])
 def health_check():
     if request.args.get('ready', False):
-        if not os.path.isfile(READY_FILE):
+        if RECOVERY_MODE or not os.path.isfile(READY_FILE):
             return ('', 400)
     response = make_response(render_template('pages/health_check.html', content="OK"), 200)
     response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, post-check=0, pre-check=0, max-age=0'
@@ -139,6 +163,8 @@ def check_restart_status():
 @login_required
 @roles_required(['admin', 'developer'])
 def restart_ajax():
+    if managed_installation():
+        return ('Legacy managed reset is unsupported; use the independent executor.', 409)
     if not current_app.config['ALLOW_RESTARTING']:
         return ('File not found', 404)
     # logmessage("restart_ajax: action is " + str(request.form.get('action', None)))
@@ -308,6 +334,8 @@ def js_bundle_no_query():
 
 @main_bp.route('/packagestatic/<package>/<path:filename>', methods=['GET'])
 def package_static(package, filename):
+    from docassemble.webapp.packages.playground_overlay_runtime import authorize_reference
+    authorize_reference(package)
     try:
         attach = int(request.args.get('attachment', 0))
     except:
@@ -320,7 +348,11 @@ def package_static(package, filename):
         filename = re.sub(r'^\.+', '', filename)
         filename = re.sub(r'\/\.+', '/', filename)
         the_file = package_data_filename(str(package) + ':data/static/' + str(filename))
-    except:
+    except Exception as error:
+        from docassemble.webapp.packages.playground_overlay_runtime import load_error
+        overlay_response = load_error(error)
+        if overlay_response is not None:
+            return overlay_response
         return ('File not found', 404)
     if the_file is None:
         return ('File not found', 404)
@@ -335,6 +367,10 @@ def package_static(package, filename):
 
 
 def favicon_file(filename, alt=None):
+    if RECOVERY_MODE:
+        # The configured favicon may live in a user package; recovery must not
+        # import user packages.  Core favicons are not part of recovery.
+        return ('File not found', 404)
     the_dir = package_data_filename(daconfig.get('favicon', 'docassemble.webapp:data/static/favicon'))
     if the_dir is None or not os.path.isdir(the_dir):
         logmessage("favicon_file: could not find favicon directory")

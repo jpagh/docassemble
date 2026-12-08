@@ -1,3 +1,8 @@
+from docassemble.base.managed import reject_legacy_operation
+
+if __name__ == '__main__':
+    reject_legacy_operation('legacy restart CLI')
+
 import datetime
 import sys
 import os
@@ -13,6 +18,7 @@ def errlog(text):
 
 
 def main():
+    reject_legacy_operation('legacy restart')
     container_role = ':' + os.environ.get('CONTAINERROLE', '') + ':'
     errlog("checking to see if running create_tables is necessary")
     if ':all:' in container_role or ':cron:' in container_role:

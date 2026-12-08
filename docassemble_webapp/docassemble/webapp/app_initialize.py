@@ -14,7 +14,11 @@ def init_app(the_app):
     # get configuration
     from docassemble.webapp.config import daconfig, in_cron
     from docassemble.webapp import setup
+    from docassemble.webapp.recovery import RECOVERY_MODE, recovery_bp
     setup.init_app(the_app)
+    if RECOVERY_MODE:
+        from docassemble.webapp import recovery
+        recovery.init_app(the_app)
     import docassemble.webapp.log_initialize
     # secret key
     the_app.secret_key = daconfig.get('secretkey', '38ihfiFehfoU34mcq_4clirglw3g4o87')
@@ -123,11 +127,17 @@ def init_app(the_app):
     pm.register(docassemble.webapp.files.file_number)
     the_app.register_blueprint(files_bp)
     # packages blueprint
-    from docassemble.webapp.packages import packages_bp
-    if the_app.config['ENABLE_API']:
-        import docassemble.webapp.packages.api
-    import docassemble.webapp.packages.views
-    the_app.register_blueprint(packages_bp)
+    if not RECOVERY_MODE:
+        from docassemble.webapp.packages import packages_bp
+        if the_app.config['ENABLE_API']:
+            import docassemble.webapp.packages.api
+        import docassemble.webapp.packages.views
+        the_app.register_blueprint(packages_bp)
+    # Deliberately separate managed package-only scratch surface, even disabled.
+    from docassemble.base.managed import managed_installation
+    if managed_installation() and not RECOVERY_MODE:
+        from docassemble.webapp.develop.overlay import playground_overlay_bp
+        the_app.register_blueprint(playground_overlay_bp)
     # develop blueprint
     if the_app.config['ENABLE_PLAYGROUND']:
         from docassemble.webapp.develop import develop_bp
@@ -153,15 +163,16 @@ def init_app(the_app):
         import docassemble.webapp.ml.hooks
         pm.register(docassemble.webapp.ml.hooks)
     # interview blueprint
-    from docassemble.webapp.interview import interview_bp
-    import docassemble.webapp.interview.hooks
-    pm.register(docassemble.webapp.interview.hooks)
-    import docassemble.webapp.interview.helpers
-    pm.register(docassemble.webapp.interview.helpers)
-    if the_app.config['ENABLE_API']:
-        import docassemble.webapp.interview.api
-    import docassemble.webapp.interview.views
-    the_app.register_blueprint(interview_bp)
+    if not RECOVERY_MODE:
+        from docassemble.webapp.interview import interview_bp
+        import docassemble.webapp.interview.hooks
+        pm.register(docassemble.webapp.interview.hooks)
+        import docassemble.webapp.interview.helpers
+        pm.register(docassemble.webapp.interview.helpers)
+        if the_app.config['ENABLE_API']:
+            import docassemble.webapp.interview.api
+        import docassemble.webapp.interview.views
+        the_app.register_blueprint(interview_bp)
     # api blueprint
     if the_app.config['ENABLE_API']:
         from docassemble.webapp.api import api_bp
@@ -249,12 +260,16 @@ def init_app(the_app):
     from docassemble.webapp.utils.helpers import url_for_interview
     from docassemble.webapp.utils.hooks import url_for
     the_app.jinja_env.globals.update(url_for=url_for, url_for_interview=url_for_interview)
+    # restricted recovery administration
+    if RECOVERY_MODE:
+        the_app.register_blueprint(recovery_bp)
     # lifecycle
     from docassemble.webapp import lifecycle
     lifecycle.init_app(the_app)
     # error handling
-    from docassemble.webapp import errors
-    errors.init_app(the_app)
+    if not RECOVERY_MODE:
+        from docassemble.webapp import errors
+        errors.init_app(the_app)
     # csrf
     csrf.init_app(the_app)
     # babel
@@ -264,7 +279,11 @@ def init_app(the_app):
         docassemble.webapp.jsonstorage.helpers.create_custom_tables(the_app)
     # misc
     from .utils.helpers import my_default_url
-    the_app.handle_url_build_error = my_default_url
+    if RECOVERY_MODE:
+        from flask import url_for as flask_url_for
+        the_app.handle_url_build_error = lambda error, endpoint, values: flask_url_for('recovery.page')
+    else:
+        the_app.handle_url_build_error = my_default_url
     from flask import abort
     _orig_send_static = the_app.send_static_file
     def _custom_send_static(filename):

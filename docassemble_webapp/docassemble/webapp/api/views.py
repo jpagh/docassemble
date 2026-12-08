@@ -22,9 +22,11 @@ from docassemble.webapp.utils.hooks import url_for
 from docassemble.webapp.utils.logger import logmessage
 from .blueprint import api_bp
 from .forms import APIKey
+from docassemble.webapp.utils.managed_api_keys import serialized_api_key_writer
 
 @api_bp.route('/manage_api', methods=['GET', 'POST'])
 @login_required
+@serialized_api_key_writer
 def manage_api():
     setup_translation()
     if not current_user.has_role(*daconfig.get('api privileges', ['admin', 'developer'])):

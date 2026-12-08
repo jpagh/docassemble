@@ -79,3 +79,20 @@ __pycache__
 pyproject.toml
 autoimport.py
 runpylint.py
+# Raw container/build evidence is kept on disk, not committed (summaries are).
+uv-experiment/**/*evidence/**/*.log
+uv-experiment/**/*evidence/**/installed-material.json
+uv-experiment/**/*evidence/**/manifest.json
+uv-experiment/**/*evidence/**/image.json
+uv-experiment/**/*evidence/**/published-bundle/
+uv-experiment/**/*evidence/**/*.whl
+uv-experiment/ticket-*/diff.patch
+uv-experiment/ticket-*/combined-*.patch
+uv-experiment/**/*evidence/**/tooling.txt
+uv-experiment/**/*evidence/**/incompatible-blocked.json
+
+# Qualification evidence is kept on the operator's disk, never committed here:
+# raw runs can contain local development credentials, private network topology
+# and host identity.
+uv-experiment/**/evidence/
+uv-experiment/**/fix-evidence/

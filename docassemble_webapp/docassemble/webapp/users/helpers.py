@@ -1,9 +1,15 @@
 import datetime
+from functools import partial
 import copy
 import re
-from flask import flash, current_app, session
+from flask import flash, current_app, session, request
 from flask_login import current_user
 from sqlalchemy import select
+from docassemble.base.managed import managed_installation
+from docassemble.base.managed_preparation import PreparationError
+from docassemble.webapp.database import dbtableprefix
+from docassemble.webapp.users.managed import change_privilege, deactivate_user, delete_privilege, lock_authority
+from docassemble.webapp.users.managed_effects import run_effects
 import docassemble_flask_user
 from docassemble.base.error import DAError, DAException
 from docassemble.base.generate_key import random_alphanumeric
@@ -74,11 +80,20 @@ def make_user_inactive(user_id, email):
         raise DAException("You do not have sufficient privileges to make a user inactive")
     if user_id is None and email is None:
         raise DAException("You must supply a user ID or an e-mail address to make a user inactive")
+    if user_id is None:
+        assert isinstance(email, str)
+        email = email.strip()
+    if managed_installation():
+        try:
+            deactivate_user(db.session.connection(), dbtableprefix, user_id, email)
+            db.session.commit()
+        except PreparationError as error:
+            db.session.rollback()
+            raise DAException(str(error)) from error
+        return
     if user_id is not None:
         user = db.session.execute(select(UserModel).filter_by(id=user_id)).scalar()
     else:
-        assert isinstance(email, str)
-        email = email.strip()
         user = db.session.execute(select(UserModel).filter_by(email=email)).scalar()
     if user is None:
         raise DAException("User not found")
@@ -88,6 +103,10 @@ def make_user_inactive(user_id, email):
 
 @hookimpl(specname="server_invite_user")
 def invite_user(email_address, privilege, send):
+    managed_write = managed_installation()
+    if managed_write:
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
     if not (current_user.is_authenticated and current_user.has_role_or_permission('admin', permissions=['create_user'])):
         raise DAError("You do not have sufficient privileges to create a new user")
     role_name = privilege or 'user'
@@ -103,13 +122,19 @@ def invite_user(email_address, privilege, send):
         return DAError("A user with that email address already exists")
     user_invite = MyUserInvitation(email=email_address, role_id=the_role_id, invited_by_user_id=current_user.id)
     db.session.add(user_invite)
-    db.session.commit()
+    if managed_write:
+        # The ID is needed for signing, not an independently committed invite.
+        db.session.flush()
+    else:
+        db.session.commit()
     token = current_app.user_manager.generate_token(user_invite.id)
     accept_invite_link = url_for('user.register',
                                  token=token,
                                  _external=True)
     user_invite.token = token
     db.session.commit()
+    # Send only after the complete invitation commits. Failure revokes under a
+    # fresh lock; it never restores authority or claims mail delivery is atomic.
     if send:
         try:
             logmessage("Trying to send invite e-mail to " + str(user_invite.email))
@@ -120,6 +145,9 @@ def invite_user(email_address, privilege, send):
                 logmessage("Failed to send invite e-mail: " + e.__class__.__name__ + ': ' + str(e))
             except:
                 logmessage("Failed to send invite e-mail")
+            if managed_write:
+                lock_authority(db.session.connection(), dbtableprefix)
+                db.session.expire_all()
             db.session.delete(user_invite)
             db.session.commit()
             raise DAError("Invitation email failed to send") from e
@@ -156,6 +184,9 @@ def get_permissions_of_privilege(privilege, privileged):
 
 @hookimpl
 def add_privilege(privilege):
+    if managed_installation():
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
     if not current_user.has_role_or_permission('admin', permissions=['edit_privileges']):
         raise DAException('You do not have sufficient privileges to add a privilege.')
     role_names = get_privileges_list(admin=False)
@@ -171,6 +202,14 @@ def remove_privilege(privilege):
         raise DAException('You do not have sufficient privileges to delete a privilege.')
     if privilege in ['user', 'admin', 'developer', 'advocate', 'cron']:
         raise DAException('The specified privilege is built-in and cannot be deleted.')
+    if managed_installation():
+        try:
+            delete_privilege(db.session.connection(), dbtableprefix, privilege)
+            db.session.commit()
+        except PreparationError as error:
+            db.session.rollback()
+            raise DAException(str(error)) from error
+        return
     role = db.session.execute(select(Role).filter_by(name=privilege)).scalar()
     if role is None:
         raise DAException('The privilege ' + str(privilege) + ' did not exist.')
@@ -184,10 +223,18 @@ def add_user_privilege(user_id, privilege):
         raise DAException('You do not have sufficient privileges to give another user a privilege.')
     if privilege in ('admin', 'developer', 'advocate', 'cron') and not current_user.has_role_or_permission('admin'):
         raise DAException('You do not have sufficient privileges to give the user this privilege.')
-    if privilege not in get_privileges_list(admin=True):
+    if not managed_installation() and privilege not in get_privileges_list(admin=True):
         raise DAException('The specified privilege does not exist.')
     if privilege == 'cron':
         raise DAException('You cannot give a user the cron privilege.')
+    if managed_installation():
+        try:
+            change_privilege(db.session.connection(), dbtableprefix, user_id, privilege, add=True)
+            db.session.commit()
+        except PreparationError as error:
+            db.session.rollback()
+            raise DAException(str(error)) from error
+        return
     user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).where(UserModel.id == user_id)).scalar()
     if user is None or user.social_id.startswith('disabled$'):
         raise DAException("The specified user did not exist")
@@ -212,8 +259,16 @@ def remove_user_privilege(user_id, privilege):
         raise DAException('You cannot take away the admin privilege from the current user.')
     if privilege in ('admin', 'developer', 'advocate', 'cron') and not current_user.has_role('admin'):
         raise DAException('You do not have sufficient privileges to take away this privilege.')
-    if privilege not in get_privileges_list(admin=True):
+    if not managed_installation() and privilege not in get_privileges_list(admin=True):
         raise DAException('The specified privilege does not exist.')
+    if managed_installation():
+        try:
+            change_privilege(db.session.connection(), dbtableprefix, user_id, privilege, add=False)
+            db.session.commit()
+        except PreparationError as error:
+            db.session.rollback()
+            raise DAException(str(error)) from error
+        return
     user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).where(UserModel.id == user_id)).scalar()
     if user is None or user.social_id.startswith('disabled$'):
         raise DAException("The specified user did not exist")
@@ -249,6 +304,8 @@ def create_user(email, password, privileges, info):
         info = info.elements
     if not isinstance(info, dict):
         raise DAException("The info parameter to create_user() must be a dictionary.")
+    if managed_installation():
+        lock_authority(db.session.connection(), dbtableprefix)
     user, user_email = current_app.user_manager.find_user_by_email(email)  # pylint: disable=unused-variable
     if user:
         raise DAException("That e-mail address is already being used.")
@@ -300,10 +357,15 @@ def set_user_info(kwargs):
     if not current_user.has_role_or_permission('admin', permissions=['edit_user_info']):
         if (user_id is not None and current_user.id != user_id) or (email is not None and current_user.email != email):
             raise DAException("You do not have sufficient privileges to edit user information")
+    managed_write = managed_installation()
+    effects = []
+    if managed_write:
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
     if user_id is not None:
-        user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).filter_by(id=user_id)).scalar()
+        user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).filter_by(id=user_id)).unique().scalar()
     else:
-        user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).filter_by(email=email)).scalar()
+        user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).filter_by(email=email)).unique().scalar()
     if user is None or user.social_id.startswith('disabled$'):
         raise DAException("User not found")
     editing_self = current_user.same_as(user.id)
@@ -323,6 +385,17 @@ def set_user_info(kwargs):
             raise DAException("Cannot change active status of the current user.")
         if not current_user.has_role_or_permission('admin', permissions=['edit_user_active_status']):
             raise DAException("You do not have sufficient privileges to edit this user's active status.")
+    if managed_write and 'privileges' in kwargs and isinstance(kwargs['privileges'], (list, tuple, set)):
+        privileges = set(kwargs['privileges'])
+        if not privileges:
+            raise DAException("Cannot remove all of a user's privileges.")
+        existing = {role.name for role in user.roles}
+        if 'cron' in privileges - existing:
+            raise DAException('You cannot give a user the cron privilege.')
+        if editing_self and 'admin' in existing - privileges:
+            raise DAException('You cannot take away the admin privilege from the current user.')
+        if (privileges - existing) & {'admin', 'developer', 'advocate'} and not current_user.has_role_or_permission('admin'):
+            raise DAException('You do not have sufficient privileges to give the user this privilege.')
     for key, val in kwargs.items():
         if key in ('first_name', 'last_name', 'country', 'subdivisionfirst', 'subdivisionsecond', 'subdivisionthird', 'organization', 'timezone', 'language'):
             setattr(user, key, val)
@@ -333,11 +406,28 @@ def set_user_info(kwargs):
             user_manager = current_app.user_manager
             if (not user_manager.get_password(user)) or (not user_manager.verify_password(kwargs['old_password'], user)):
                 raise DAException("The old_password is incorrect")
-            substitute_secret(pad_to_16(MD5Hash(data=kwargs['old_password']).hexdigest()), pad_to_16(MD5Hash(data=kwargs['password']).hexdigest()), user=user)
+            if managed_write:
+                substitute_secret(pad_to_16(MD5Hash(data=kwargs['old_password']).hexdigest()), pad_to_16(MD5Hash(data=kwargs['password']).hexdigest()), user=user, effects=effects)
+            else:
+                substitute_secret(pad_to_16(MD5Hash(data=kwargs['old_password']).hexdigest()), pad_to_16(MD5Hash(data=kwargs['password']).hexdigest()), user=user)
         user.user_auth.password = current_app.user_manager.hash_password(kwargs['password'])
     if 'active' in kwargs:
         user.active = kwargs['active']
+    if managed_write and 'privileges' in kwargs and isinstance(kwargs['privileges'], (list, tuple, set)):
+        try:
+            for role in existing - privileges:
+                change_privilege(db.session.connection(), dbtableprefix, user.id, role, add=False)
+            for role in privileges - existing:
+                change_privilege(db.session.connection(), dbtableprefix, user.id, role, add=True)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
+        run_effects(effects)
+        return
     db.session.commit()
+    if managed_write:
+        run_effects(effects)
     if 'privileges' in kwargs and isinstance(kwargs['privileges'], (list, tuple, set)):
         if len(kwargs['privileges']) == 0:
             raise DAException("Cannot remove all of a user's privileges.")
@@ -449,8 +539,45 @@ def needs_to_change_password():
     return False
 
 
-def login_or_register(sender, user, source, **extra):  # pylint: disable=unused-argument
-    # logmessage("login or register!")
+def login_or_register(sender, user, source, effects=None, newsecret=None, **extra):  # pylint: disable=unused-argument
+    if managed_installation():
+        if user.id is not None and getattr(request, '_managed_login_migrated_user_id', None) == user.id:
+            return
+        owns_commit = effects is None
+        lock_authority(db.session.connection(), dbtableprefix)
+        if owns_commit:
+            db.session.expire_all()
+            effects = []
+        db.session.flush()
+        to_convert = []
+        if 'i' in session:
+            effects.append(partial(get_session, session['i']))
+        if 'tempuser' in session:
+            to_convert.extend(sub_temp_user_dict_key(session['tempuser'], user.id, effects=effects))
+        interviews = dict(session.get('sessions', {}))
+        if 'i' in session and 'uid' in session:
+            interviews.setdefault(session['i'], {'uid': session['uid']})
+        for filename, info in interviews.items():
+            if (filename, info['uid']) not in to_convert:
+                to_convert.append((filename, info['uid']))
+                save_user_dict_key(info['uid'], filename, priors=True, user=user, effects=effects)
+                effects.append(partial(update_session, filename, key_logged=True))
+        if newsecret is None:
+            newsecret = fix_secret(user=user, to_convert=to_convert, effects=effects)
+        else:
+            substitute_secret(str(request.cookies.get('secret', None)), newsecret, user=user, to_convert=to_convert, effects=effects)
+        sub_temp_other(user, effects=effects, newsecret=newsecret)
+        if not (source == 'register' and daconfig.get('confirm registration', False)):
+            effects.append(partial(session.__setitem__, 'user_id', user.id))
+        if user.language:
+            effects.append(partial(session.__setitem__, 'language', user.language))
+            effects.append(partial(set_language, user.language))
+        effects.append(partial(setattr, request, '_managed_login_migrated_user_id', user.id))
+        if owns_commit:
+            db.session.commit()
+            run_effects(effects)
+        return
+    # Legacy plugin ordering and independent commits are unchanged.
     if 'i' in session:  # TEMPORARY
         get_session(session['i'])
     to_convert = []
@@ -469,6 +596,20 @@ def login_or_register(sender, user, source, **extra):  # pylint: disable=unused-
     if user.language:
         session['language'] = user.language
         set_language(user.language)
+
+
+def assign_registration_role(user, user_invite=None):
+    """Caller owns the commit; registration must publish account AND role together."""
+    lock_authority(db.session.connection(), dbtableprefix)
+    # Do not expire pending new-account fields. Callers acquire before reads;
+    # a standalone signal expires persisted state before invoking this helper.
+    role = None
+    if user_invite is not None:
+        role = db.session.execute(select(Role).filter_by(id=user_invite.role_id)).scalar()
+    if role is None:
+        role = db.session.execute(select(Role).filter_by(name='user')).scalar_one()
+    user.roles = [role]
+    user.last_login = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
 def update_last_login(user):

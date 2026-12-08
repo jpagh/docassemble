@@ -24,6 +24,9 @@ from docassemble_flask_user.forms import (
     password_validator,
     unique_email_validator,
 )
+from docassemble.base.managed import managed_installation
+from docassemble.webapp.database import dbtableprefix
+from docassemble.webapp.users.managed import lock_authority
 from docassemble.base.language.words import LazyWord as word, word as non_lazy_word
 from docassemble.base.generate_key import random_alphanumeric
 from docassemble.webapp.config import BAN_IP_ADDRESSES, daconfig
@@ -175,6 +178,9 @@ class MySignInForm(LoginForm):
                 if connect.whoami_s() is not None:
                     connect.unbind_s()
                     user_manager = current_app.user_manager
+                    if managed_installation():
+                        lock_authority(db.session.connection(), dbtableprefix)
+                        db.session.expire_all()
                     user, user_email = user_manager.find_user_by_email(self.email.data)  # pylint: disable=unused-variable
                     if not user:
                         while True:

@@ -1,7 +1,7 @@
 import json
 import re
-from flask import request, current_app
-from flask_login import login_user, current_user
+from flask import request, current_app, g
+from flask_login import current_user
 from sqlalchemy import select
 from docassemble.base.generate_key import random_alphanumeric
 from docassemble.base.thread_context import this_thread
@@ -12,7 +12,9 @@ from docassemble.webapp.utils.helpers import current_info, get_requester_ip
 from docassemble.webapp.extensions import db
 from docassemble.webapp.users.models import UserModel
 from docassemble.webapp.users.helpers import update_last_login
+from docassemble.webapp.utils.managed_api_keys import serialized_api_key_writer
 
+@serialized_api_key_writer
 def add_api_key(user_id, name, method, allowed, permissions=None):
     info = {'constraints': allowed, 'method': method, 'name': name, 'permissions': permissions if permissions is not None else []}
     success = False
@@ -82,11 +84,13 @@ def get_api_info(user_id, name=None, api_key=None):
     return result
 
 
+@serialized_api_key_writer
 def delete_api_key(user_id, api_key):
     key = 'da:apikey:userid:' + str(user_id) + ':key:' + encrypt_api_key(api_key, current_app.secret_key) + ':info'
     r.delete(key)
 
 
+@serialized_api_key_writer
 def update_api_key(user_id, api_key, name, method, allowed, add_to_allowed, remove_from_allowed, permissions, add_to_permissions, remove_from_permissions):
     key = 'da:apikey:userid:' + str(user_id) + ':key:' + encrypt_api_key(api_key, current_app.secret_key) + ':info'
     try:
@@ -156,6 +160,11 @@ def get_api_key():
     return api_key
 
 
+def api_record_constraints_allow(info, clientip, referer):
+    from docassemble.base.managed_requests import api_record_constraints_allow as validate
+    return validate(info, clientip, referer)
+
+
 def api_verify(roles=None, permissions=None):
     api_key = get_api_key()
     if api_key is None:
@@ -179,32 +188,10 @@ def api_verify(roles=None, permissions=None):
     if not isinstance(info, dict):
         logmessage("api_verify: API information was in the wrong format")
         return False
-    if len(info['constraints']) > 0:
-        clientip = get_requester_ip(request)
-        if info['method'] == 'ip' and clientip not in info['constraints']:
-            logmessage("api_verify: IP address " + str(clientip) + " did not match")
-            return False
-        if info['method'] == 'referer':
-            if not request.referrer:
-                the_referer = request.headers.get('Origin', None)
-                if not the_referer:
-                    logmessage("api_verify: could not authorize based on referer because no referer provided")
-                    return False
-            else:
-                the_referer = request.referrer
-            matched = False
-            for constraint in info['constraints']:
-                constraint = re.sub(r'^[\*]+|[\*]+$', '', constraint)
-                constraint = re.escape(constraint)
-                constraint = re.sub(r'\\\*+', '.*', constraint)
-                the_referer = re.sub(r'\?.*', '', the_referer)
-                the_referer = re.sub(r'^https?://([^/]*)/', r'\1', the_referer)
-                if re.search(constraint, the_referer):
-                    matched = True
-                    break
-            if not matched:
-                logmessage("api_verify: authorization failure referer " + str(the_referer) + " could not be matched")
-                return False
+    if not api_record_constraints_allow(info, get_requester_ip(request),
+                                        request.referrer or request.headers.get('Origin')):
+        logmessage("api_verify: credential origin constraint failed")
+        return False
     user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).where(UserModel.id == user_id)).scalar()
     if user is None or user.social_id.startswith('disabled$'):
         logmessage("api_verify: user does not exist")
@@ -212,11 +199,12 @@ def api_verify(roles=None, permissions=None):
     if not user.active:
         logmessage("api_verify: user is no longer active")
         return False
-    login_user(user, remember=False)
+    # Flask-Login's request-local identity only: login_user writes browser
+    # authentication into the session, escaping scoped API-key permissions.
+    g._login_user = user
+    user.limited_api = bool(user.has_role('admin') and info.get('permissions'))
+    user.limits = info.get('permissions', [])
     update_last_login(user)
-    if current_user.has_role('admin') and 'permissions' in info and len(info['permissions']) > 0:
-        current_user.limited_api = True
-        current_user.limits = info['permissions']
     ok_permission = False
     if permissions:
         for permission in permissions:
@@ -243,6 +231,7 @@ def fix_api_key(match):
     return 'da:apikey:userid:' + match.group(1) + ':key:' + encrypt_api_key(match.group(2), current_app.secret_key) + ':info'
 
 
+@serialized_api_key_writer
 def fix_api_keys():
     to_delete = []
     for rkey in r.keys('da:api:userid:*:key:*:info'):

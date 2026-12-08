@@ -220,36 +220,63 @@ def manage_chat_logs(mode, kwargs):
         for chat_entry in db.session.execute(select(ChatLog).filter_by(temp_user_id=int(kwargs['temp_user_id'])).with_for_update()).scalars():
             chat_entry.user_id = kwargs['new_user_id']
             chat_entry.temp_user_id = None
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
         for chat_entry in db.session.execute(select(ChatLog).filter_by(temp_owner_id=int(kwargs['temp_user_id'])).with_for_update()).scalars():
             chat_entry.owner_id = kwargs['new_user_id']
             chat_entry.temp_owner_id = None
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 1:
         db.session.execute(delete(ChatLog).where(ChatLog.temp_owner_id == kwargs['temp_user_id']))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
         db.session.execute(delete(ChatLog).where(ChatLog.temp_user_id == kwargs['temp_user_id']))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 2:
         db.session.execute(delete(ChatLog).where(ChatLog.owner_id == kwargs['user_id']))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
         db.session.execute(delete(ChatLog).where(ChatLog.user_id == kwargs['user_id']))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 3:
         db.session.execute(delete(ChatLog).filter_by(key=kwargs['key'], filename=kwargs['filename']))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 4:
         for record in db.session.execute(select(ChatLog).filter_by(key=kwargs['key'], filename=kwargs['filename'], encrypted=True).with_for_update()).scalars():
             phrase = decrypt_phrase(record.message, kwargs['secret'])
             record.message = pack_phrase(phrase)
             record.encrypted = False
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 5:
         for record in db.session.execute(select(ChatLog).filter_by(key=kwargs['key'], filename=kwargs['filename'], encrypted=False).with_for_update()).scalars():
             phrase = unpack_phrase(record.message)
             record.message = encrypt_phrase(phrase, kwargs['secret'])
             record.encrypted = True
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     elif mode == 6:
         for record in db.session.execute(select(ChatLog).filter_by(key=kwargs['key'], filename=kwargs['filename'], encrypted=True).with_for_update()).scalars():
             try:
@@ -258,4 +285,7 @@ def manage_chat_logs(mode, kwargs):
                 logmessage("substitute_secret: error decrypting phrase for filename " + kwargs['filename'] + " and uid " + kwargs['key'])
                 continue
             record.message = encrypt_phrase(phrase, kwargs['newsecret'])
-        db.session.commit()
+        if kwargs.get('transaction_owned', False):
+            db.session.flush()
+        else:
+            db.session.commit()

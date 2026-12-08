@@ -1,10 +1,14 @@
 # pylint: disable=unused-import
 # ruff: noqa: F401
 import re
+import datetime
 from flask import abort, flash, current_app, redirect, request, session
 from flask_login import current_user, login_user
 from sqlalchemy import select
 from docassemble.base.language.words import word
+from docassemble.base.managed import managed_installation
+from docassemble.webapp.database import dbtableprefix
+from docassemble.webapp.users.managed import lock_authority
 from docassemble.webapp.config import daconfig
 from docassemble.webapp.app_object import flaskapp as app
 from docassemble.webapp.extensions import csrf
@@ -16,7 +20,8 @@ from docassemble.webapp.interview.helpers import (
     save_user_dict_key,
 )
 from docassemble.webapp.sessions import update_session, get_session
-from docassemble.webapp.users.helpers import update_last_login
+from docassemble.webapp.users.helpers import update_last_login, login_or_register
+from docassemble.webapp.users.managed_effects import run_effects
 from docassemble.webapp.users.models import UserModel
 from docassemble.webapp.utils.helpers import verify_email, MD5Hash, pad_to_16
 from docassemble.webapp.utils.hooks import url_for
@@ -74,6 +79,10 @@ def oauth_callback(provider):
     if social_id is None:
         flash(word('Authentication failed.'), 'error')
         return redirect(url_for('admin.interview_list', from_login='1'))
+    managed_write = managed_installation()
+    if managed_write:
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
     user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).filter_by(social_id=social_id)).scalar()
     if not user:
         user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).where(UserModel.email.ilike(email))).scalar()
@@ -94,24 +103,35 @@ def oauth_callback(provider):
         if 'language' in name_data and name_data['language']:
             user.language = name_data['language']
         db.session.add(user)
+        if not managed_write:
+            db.session.commit()
+    if managed_write:
+        effects = []
+        db.session.flush()
+        user.last_login = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        secret = pad_to_16(MD5Hash(data=social_id).hexdigest())
+        login_or_register(None, user, 'oauth', effects=effects, newsecret=secret)
         db.session.commit()
+        run_effects(effects)
     session["_flashes"] = []
     login_user(user, remember=False)
-    update_last_login(user)
-    if 'i' in session:  # TEMPORARY
-        get_session(session['i'])
-    to_convert = []
-    if 'tempuser' in session:
-        to_convert.extend(sub_temp_user_dict_key(session['tempuser'], user.id))
-    if 'sessions' in session:
-        for filename, info in session['sessions'].items():
-            if (filename, info['uid']) not in to_convert:
-                to_convert.append((filename, info['uid']))
-                save_user_dict_key(info['uid'], filename, priors=True, user=user)
-                update_session(filename, key_logged=True)
-    # logmessage("oauth_callback: calling substitute_secret")
-    secret = substitute_secret(str(request.cookies.get('secret', None)), pad_to_16(MD5Hash(data=social_id).hexdigest()), to_convert=to_convert)
-    sub_temp_other(user)
+    if not managed_write:
+        update_last_login(user)
+    if not managed_write:
+        if 'i' in session:  # TEMPORARY
+            get_session(session['i'])
+        to_convert = []
+        if 'tempuser' in session:
+            to_convert.extend(sub_temp_user_dict_key(session['tempuser'], user.id))
+        if 'sessions' in session:
+            for filename, info in session['sessions'].items():
+                if (filename, info['uid']) not in to_convert:
+                    to_convert.append((filename, info['uid']))
+                    save_user_dict_key(info['uid'], filename, priors=True, user=user)
+                    update_session(filename, key_logged=True)
+        # logmessage("oauth_callback: calling substitute_secret")
+        secret = substitute_secret(str(request.cookies.get('secret', None)), pad_to_16(MD5Hash(data=social_id).hexdigest()), to_convert=to_convert)
+        sub_temp_other(user)
     if 'next' in session:
         the_url = session['next']
         del session['next']

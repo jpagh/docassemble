@@ -3,6 +3,7 @@ from sqlalchemy import Integer, String, Text, ForeignKey, Boolean, text, true, f
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from docassemble.webapp.database import dbtableprefix
 from docassemble.webapp.db_base import Base
+from docassemble.base.managed_records import preparation_tables
 
 
 class Package(Base):
@@ -53,3 +54,64 @@ class Install(Base):
         Integer,
         ForeignKey(dbtableprefix + "package.id", ondelete="CASCADE"),
     )
+
+
+# Additive records are also consumed by independent preparation tooling. Merely
+# creating these empty tables does not adopt Package/Install rows as intent.
+_managed_tables = preparation_tables(dbtableprefix, Base.metadata)
+
+
+class EnvironmentState(Base):
+    __table__ = _managed_tables['environment_state']
+
+
+class ManagedPackageIdentity(Base):
+    __table__ = _managed_tables['package_identity']
+
+
+class RequirementContribution(Base):
+    __table__ = _managed_tables['requirement_contribution']
+
+
+class Candidate(Base):
+    __table__ = _managed_tables['candidate']
+
+
+class Revision(Base):
+    __table__ = _managed_tables['revision']
+
+
+class InstallationAttempt(Base):
+    __table__ = _managed_tables['installation_attempt']
+
+
+class HostEnvironment(Base):
+    __table__ = _managed_tables['host_environment']
+
+
+class ObservedConfig(Base):
+    __table__ = _managed_tables['observed_config']
+
+
+class RequestDeduplication(Base):
+    __table__ = _managed_tables['request_deduplication']
+
+
+class PublicationResult(Base):
+    __table__ = _managed_tables['publication_result']
+
+
+class RetryResult(Base):
+    __table__ = _managed_tables['retry_result']
+
+
+class AccountCleanup(Base):
+    __table__ = _managed_tables['account_cleanup']
+
+
+class PreparationWorker(Base):
+    __table__ = _managed_tables['preparation_worker']
+
+
+class CandidateMaterial(Base):
+    __table__ = _managed_tables['candidate_material']

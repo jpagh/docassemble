@@ -5,5 +5,9 @@ from docassemble.webapp.startup import initialize
 application = app
 initialize(app)
 
+# No overlay code is discoverable during initialize/preloads or recovery.
+from docassemble.webapp.packages.playground_overlay_runtime import attach
+attach(app)
+
 if __name__ == "__main__":
     app.run()

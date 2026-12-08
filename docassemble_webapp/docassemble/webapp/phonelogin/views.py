@@ -1,3 +1,4 @@
+import datetime
 from flask import (
     current_app,
     request,
@@ -12,6 +13,9 @@ from sqlalchemy import select
 from docassemble.base.functions import phone_number_in_e164, phone_number_is_valid
 from docassemble.base.generate_key import random_digits
 from docassemble.base.language.words import word
+from docassemble.base.managed import managed_installation
+from docassemble.webapp.database import dbtableprefix
+from docassemble.webapp.users.managed import lock_authority
 from docassemble.base.thread_context import this_thread
 from docassemble.base.util import send_sms
 from docassemble.webapp.config import daconfig
@@ -23,7 +27,8 @@ from docassemble.webapp.interview.helpers import (
     save_user_dict_key,
 )
 from docassemble.webapp.sessions import update_session, get_session
-from docassemble.webapp.users.helpers import update_last_login
+from docassemble.webapp.users.helpers import update_last_login, login_or_register
+from docassemble.webapp.users.managed_effects import run_effects
 from docassemble.webapp.users.models import UserModel
 from docassemble.webapp.utils.helpers import (
     detect_mobile,
@@ -125,6 +130,10 @@ def phone_login_verify():
     if submitted or (request.method == 'POST' and form.submit.data):
         if form.validate():
             social_id = 'phone$' + str(phone_number)
+            managed_write = managed_installation()
+            if managed_write:
+                lock_authority(db.session.connection(), dbtableprefix)
+                db.session.expire_all()
             user = db.session.execute(select(UserModel).options(db.joinedload(UserModel.roles)).filter_by(social_id=social_id)).scalar()
             if user and user.active is False:
                 flash(word("Your account has been disabled."), 'error')
@@ -132,22 +141,33 @@ def phone_login_verify():
             if not user:
                 user = UserModel(social_id=social_id, nickname=phone_number, active=True)
                 db.session.add(user)
+                if not managed_write:
+                    db.session.commit()
+            if managed_write:
+                effects = []
+                db.session.flush()
+                user.last_login = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+                secret = pad_to_16(MD5Hash(data=social_id).hexdigest())
+                login_or_register(None, user, 'phone', effects=effects, newsecret=secret)
                 db.session.commit()
+                run_effects(effects)
             login_user(user, remember=False)
-            update_last_login(user)
+            if not managed_write:
+                update_last_login(user)
             r.delete('da:phonelogin:ip:' + str(get_requester_ip(request)) + ':phone:' + phone_number)
-            to_convert = []
-            if 'i' in session:  # TEMPORARY
-                get_session(session['i'])
-            if 'tempuser' in session:
-                to_convert.extend(sub_temp_user_dict_key(session['tempuser'], user.id))
-            if 'sessions' in session:
-                for filename, info in session['sessions'].items():
-                    if (filename, info['uid']) not in to_convert:
-                        to_convert.append((filename, info['uid']))
-                        save_user_dict_key(info['uid'], filename, priors=True, user=user)
-                        update_session(filename, key_logged=True)
-            secret = substitute_secret(str(request.cookies.get('secret', None)), pad_to_16(MD5Hash(data=social_id).hexdigest()), user=user, to_convert=to_convert)
+            if not managed_write:
+                to_convert = []
+                if 'i' in session:  # TEMPORARY
+                    get_session(session['i'])
+                if 'tempuser' in session:
+                    to_convert.extend(sub_temp_user_dict_key(session['tempuser'], user.id))
+                if 'sessions' in session:
+                    for filename, info in session['sessions'].items():
+                        if (filename, info['uid']) not in to_convert:
+                            to_convert.append((filename, info['uid']))
+                            save_user_dict_key(info['uid'], filename, priors=True, user=user)
+                            update_session(filename, key_logged=True)
+                secret = substitute_secret(str(request.cookies.get('secret', None)), pad_to_16(MD5Hash(data=social_id).hexdigest()), user=user, to_convert=to_convert)
             response = redirect(url_for('admin.interview_list', from_login='1'))
             response.set_cookie('secret', secret, httponly=True, secure=current_app.config['SESSION_COOKIE_SECURE'], samesite=current_app.config['SESSION_COOKIE_SAMESITE'])
             return response

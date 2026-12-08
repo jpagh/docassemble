@@ -41,7 +41,24 @@ document.addEventListener("DOMContentLoaded", function () {
   $(document).ready(function () {
     default_branch = daDefaultBranch;
     get_branches();
-    $("#giturl").on("change", get_branches);
+    function sync_requirement() {
+      // A Git URL install is named-only; the name is never inferred from the URL.
+      var has_url = $.trim($("#giturl").val() || "") !== "";
+      $("#requirement").prop("required", has_url);
+    }
+    sync_requirement();
+    $("#giturl").on("change", function () {
+      get_branches();
+      sync_requirement();
+    });
+    $("#giturl").on("keyup", sync_requirement);
+    $("form").on("submit", function (event) {
+      if ($.trim($("#giturl").val() || "") !== "" && $.trim($("#requirement").val() || "") === "") {
+        event.preventDefault();
+        sync_requirement();
+        $("#requirement").trigger("focus");
+      }
+    });
     $("#zipfile").on("change", function () {
       var fileName = $(this).val();
       fileName = fileName.replace(/.*\\/, "");

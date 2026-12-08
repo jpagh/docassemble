@@ -1,4 +1,8 @@
 #! /bin/bash
+da_gate="${DA_ROOT:-/usr/share/docassemble}/webapp/managed-consumer.sh"
+[ -f "$da_gate" ] || da_gate="$(dirname "${BASH_SOURCE[0]}")/../managed-consumer.sh"
+source "$da_gate" cron-monthly || exit 75
+unset da_gate
 
 export DA_ROOT="${DA_ROOT:-/usr/share/docassemble}"
 export DA_DEFAULT_LOCAL="local3.14"

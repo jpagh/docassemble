@@ -24,6 +24,7 @@ from docassemble.base.functions import (
 )
 from docassemble.base.hooks import secure_filename, applock
 from docassemble.base.logger import logmessage
+from docassemble.base.managed_services import conversion_environment, conversion_path
 from docassemble.base.pdfa import pdf_to_pdfa
 from docassemble.base.pdftk import pdf_encrypt
 
@@ -187,7 +188,7 @@ def initialize_pandoc():
     PANDOC_INITIALIZED = True
 
 UNOCONV_PATH = daconfig.get('unoconv path', '/usr/bin/daunoconv')
-UNOCONVERT_PATH = daconfig.get('unoconvert path', '/usr/bin/unoconvert')
+UNOCONVERT_PATH = conversion_path(daconfig.get('unoconvert path', '/usr/bin/unoconvert'))
 UNOCONV_AVAILABLE = bool('enable unoconv' in daconfig and daconfig['enable unoconv'] is True and os.path.isfile(UNOCONV_PATH) and os.access(UNOCONV_PATH, os.X_OK))
 UNOCONVERT_AVAILABLE = bool('enable unoconv' in daconfig and daconfig['enable unoconv'] is True and os.path.isfile(UNOCONVERT_PATH) and os.access(UNOCONVERT_PATH, os.X_OK))
 UNOCONV_FILTERS = {'pdfa': ['-e', 'SelectPdfVersion=1', '-e', 'UseTaggedPDF=true'], 'tagged': ['-e', 'UseTaggedPDF=true'], 'default': []}
@@ -531,7 +532,8 @@ def word_to_pdf(in_file, in_format, out_file, pdfa=False, password=None, owner_p
                 applock('obtain', 'unoconvert', maxtime=6)
                 logmessage("Trying unoconvert with " + repr(subprocess_arguments))
                 try:
-                    completed_process = subprocess.run(subprocess_arguments, cwd=tempdir, timeout=120, check=False, capture_output=True)
+                    completed_process = subprocess.run(subprocess_arguments, cwd=tempdir, timeout=120, check=False, capture_output=True,
+                                                       env=conversion_environment())
                     result = completed_process.returncode
                 except subprocess.TimeoutExpired:
                     logmessage("word_to_pdf: unoconvert took too long")
@@ -637,7 +639,8 @@ def rtf_to_docx(in_file, out_file):
                 logmessage("rtf_to_docx: call to unoconv returned non-zero response")
         elif UNOCONVERT_AVAILABLE:
             try:
-                result = subprocess.run(subprocess_arguments, cwd=tempdir, timeout=120, check=False).returncode
+                result = subprocess.run(subprocess_arguments, cwd=tempdir, timeout=120, check=False,
+                                        env=conversion_environment()).returncode
             except subprocess.TimeoutExpired:
                 logmessage("rtf_to_docx: call to unoconvert took too long")
                 result = 1
@@ -692,7 +695,9 @@ def convert_file(in_file, out_file, input_extension, output_extension):
     shutil.copyfile(in_file, from_file)
     if UNOCONV_AVAILABLE:
         subprocess_arguments = [UNOCONV_PATH, '-f', output_extension, '-o', to_file, from_file]
-    elif UNOCONV_AVAILABLE:
+    elif UNOCONVERT_AVAILABLE and os.environ.get('DA_UV_MANAGED') == 'true':
+        # Select the admitted converter in this slice; leave legacy selection
+        # unchanged (its historical duplicate UNOCONV branch was unreachable).
         subprocess_arguments = [UNOCONVERT_PATH, '--convert-to', output_extension, from_file, to_file]
     elif LIBREOFFICE_MODE in (LOCAL, REMOTE):
         subprocess_arguments = [LIBREOFFICE_PATH, '--headless', '--invisible', '--convert-to', output_extension, from_file, '--outdir', tempdir2]
@@ -712,7 +717,8 @@ def convert_file(in_file, out_file, input_extension, output_extension):
                 logmessage("convert_file: call to unoconv returned non-zero response")
         elif UNOCONVERT_AVAILABLE:
             try:
-                result = subprocess.run(subprocess_arguments, cwd=tempdir1, timeout=120, check=False).returncode
+                result = subprocess.run(subprocess_arguments, cwd=tempdir1, timeout=120, check=False,
+                                        env=conversion_environment()).returncode
             except subprocess.TimeoutExpired:
                 logmessage("convert_file: unoconvert took too long")
                 result = 1
@@ -797,7 +803,8 @@ def word_to_markdown(in_file, in_format):
                 if tries > 0:
                     logmessage("word_to_markdown: retrying unoconvert")
                 try:
-                    result = subprocess.run(subprocess_arguments, cwd=tempdir, timeout=120, check=False).returncode
+                    result = subprocess.run(subprocess_arguments, cwd=tempdir, timeout=120, check=False,
+                                            env=conversion_environment()).returncode
                 except subprocess.TimeoutExpired:
                     logmessage("word_to_markdown: unoconvert took too long")
                     result = 1

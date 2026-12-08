@@ -12,6 +12,7 @@ import httplib2
 from flask import current_app, Blueprint, render_template, request, make_response, flash
 from docassemble_flask_user import login_required, roles_required
 from docassemble.base.language.words import word
+from docassemble.base.managed import managed_installation
 from docassemble.webapp.config import LOGSERVER, LOG_DIRECTORY
 from docassemble.webapp.main.hooks import get_default_timezone
 from docassemble.webapp.translations import setup_translation
@@ -91,7 +92,8 @@ def logs():
         the_file = secure_filename_spaces_ok(the_file)
     total_bytes = 0
     if LOGSERVER is None:
-        call_sync()
+        if not managed_installation():
+            call_sync()
         files = []
         for f in os.listdir(LOG_DIRECTORY):
             path = os.path.join(LOG_DIRECTORY, f)

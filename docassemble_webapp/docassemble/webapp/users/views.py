@@ -47,6 +47,10 @@ from docassemble.base.language.language_en import comma_and_list_en
 from docassemble.base.language.words import word
 from docassemble.base.logger import logmessage
 from docassemble.base.util import send_sms
+from docassemble.base.managed import managed_installation
+from docassemble.base.managed_preparation import PreparationError
+from docassemble.webapp.database import dbtableprefix
+from docassemble.webapp.users.managed import delete_privilege_for_view, lock_authority
 from docassemble.webapp.config import (
     BAN_IP_ADDRESSES,
     DEFAULT_LANGUAGE,
@@ -59,6 +63,7 @@ from docassemble.webapp.daredis import r_user, r
 from docassemble.webapp.extensions import csrf, lm, db
 from docassemble.webapp.interview.helpers import (
     delete_temp_user_data,
+    delete_managed_account,
     delete_user_data,
     reset_user_dict,
     user_interviews,
@@ -93,7 +98,8 @@ from docassemble.webapp.utils.helpers import (
     manual_checkout,
     repad,
 )
-from .helpers import update_last_login
+from .helpers import update_last_login, assign_registration_role, login_or_register
+from docassemble.webapp.users.managed_effects import run_effects
 from .forms import (
     EditUserProfileForm,
     MFAChooseForm,
@@ -219,6 +225,16 @@ def delete_privilege(privilege_id):
     if not privilege_id:
         flash(word('The role could not be deleted.'), 'error')
         return redirect(url_for('users.privilege_list'))
+    if managed_installation():
+        try:
+            role_name = delete_privilege_for_view(db.session.connection(), dbtableprefix, privilege_id)
+            db.session.commit()
+        except PreparationError:
+            db.session.rollback()
+            flash(word('The role could not be deleted.'), 'error')
+        else:
+            flash(word('The role ' + role_name + ' was deleted.'), 'success')
+        return redirect(url_for('users.privilege_list'))
     role = db.session.execute(select(Role).filter_by(id=privilege_id)).scalar_one()
     user_role = db.session.execute(select(Role).filter_by(name='user')).scalar_one()
     if user_role is None or role is None or role.name in ['user', 'admin', 'developer', 'advocate', 'cron', 'trainer']:
@@ -247,6 +263,15 @@ def delete_privilege(privilege_id):
 @roles_required('admin', permission='edit_user_info')
 def edit_user_profile_page(user_id):
     setup_translation()
+    if managed_installation() and (request.method == 'POST' or
+                                   'disable_mfa' in request.args or
+                                   'reset_email_confirmation' in request.args or
+                                   'delete_account' in request.args or
+                                   'delete_account_complete' in request.args):
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
+        if not current_user.has_role_or_permission('admin', permissions=['edit_user_info']):
+            abort(403)
     is_admin = bool(current_user.has_roles('admin'))
     if is_admin:
         can_edit_privileges = True
@@ -287,15 +312,21 @@ def edit_user_profile_page(user_id):
         return redirect(url_for('users.edit_user_profile_page', user_id=user_id))
     if can_delete and daconfig.get('admin can delete account', True) and user.id != current_user.id:
         if 'delete_account' in request.args and int(request.args['delete_account']) == 1:
-            user_interviews(user_id=user_id, secret=None, exclude_invalid=False, action='delete_all', delete_shared=False)
-            delete_user_data(user_id, get_server_redis(), get_server_redis_user())
-            db.session.commit()
+            if managed_installation():
+                delete_managed_account(user_id, None, False, get_server_redis(), get_server_redis_user())
+            else:
+                user_interviews(user_id=user_id, secret=None, exclude_invalid=False, action='delete_all', delete_shared=False)
+                delete_user_data(user_id, get_server_redis(), get_server_redis_user())
+                db.session.commit()
             flash(word('The user account was deleted.'), 'success')
             return redirect(url_for('users.user_list'))
         if 'delete_account_complete' in request.args and int(request.args['delete_account_complete']) == 1:
-            user_interviews(user_id=user_id, secret=None, exclude_invalid=False, action='delete_all', delete_shared=True)
-            delete_user_data(user_id, get_server_redis(), get_server_redis_user())
-            db.session.commit()
+            if managed_installation():
+                delete_managed_account(user_id, None, True, get_server_redis(), get_server_redis_user())
+            else:
+                user_interviews(user_id=user_id, secret=None, exclude_invalid=False, action='delete_all', delete_shared=True)
+                delete_user_data(user_id, get_server_redis(), get_server_redis_user())
+                db.session.commit()
             flash(word('The user account was deleted.'), 'success')
             return redirect(url_for('users.user_list'))
     the_role_id = []
@@ -368,6 +399,11 @@ def edit_user_profile_page(user_id):
 @roles_required('admin', permission='edit_privileges')
 def add_privilege():
     setup_translation()
+    if managed_installation() and request.method == 'POST':
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
+        if not current_user.has_role_or_permission('admin', permissions=['edit_privileges']):
+            abort(403)
     form = NewPrivilegeForm(request.form, obj=current_user)
 
     if request.method == 'POST' and form.validate():
@@ -390,6 +426,9 @@ def add_privilege():
 @login_required
 def user_profile_page():
     setup_translation()
+    if managed_installation() and request.method == 'POST':
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
     if not (current_app.config['SHOW_PROFILE'] or current_user.has_roles(['admin'])):
         return ('File not found', 404)
     the_tz = current_user.timezone if current_user.timezone else get_default_timezone()
@@ -427,6 +466,12 @@ def user_profile_page():
 def invite():
     """ Allows users to send invitations to register an account """
     setup_translation()
+    managed_write = managed_installation() and request.method == 'POST'
+    if managed_write:
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
+        if not current_user.has_role_or_permission('admin', permissions=['create_user']):
+            abort(403)
     is_admin = bool(current_user.has_roles('admin'))
     user_manager = current_app.user_manager
 
@@ -457,6 +502,7 @@ def invite():
             the_role_id = user_role.id
 
         has_error = False
+        invitation_delivery = []
         for email_address in email_addresses:
             user, user_email = user_manager.find_user_by_email(email_address)  # pylint: disable=unused-variable
             if user:
@@ -465,13 +511,19 @@ def invite():
                 continue
             user_invite = MyUserInvitation(email=email_address, role_id=the_role_id, invited_by_user_id=current_user.id)
             db.session.add(user_invite)
-            db.session.commit()
+            if managed_write:
+                db.session.flush()
+            else:
+                db.session.commit()
             token = user_manager.generate_token(user_invite.id)
             accept_invite_link = url_for('user.register',
                                          token=token,
                                          _external=True)
 
             user_invite.token = token
+            if managed_write:
+                invitation_delivery.append((user_invite, accept_invite_link))
+                continue
             db.session.commit()
             # docassemble.webapp.daredis.clear_user_cache()
             try:
@@ -488,6 +540,21 @@ def invite():
                 # docassemble.webapp.daredis.clear_user_cache()
                 flash(word('Unable to send e-mail.  Error was: ') + str(e), 'error')
                 has_error = True
+        if managed_write:
+            # Commit the entire batch and its signed tokens before mail. Delivery
+            # is not transactional; on failure revoke only that invitation under
+            # a fresh environment lock, with no automatic send retry.
+            db.session.commit()
+            for user_invite, accept_invite_link in invitation_delivery:
+                try:
+                    emails.send_invite_email(user_invite, accept_invite_link)
+                except BaseException:
+                    lock_authority(db.session.connection(), dbtableprefix)
+                    db.session.expire_all()
+                    db.session.delete(user_invite)
+                    db.session.commit()
+                    flash(word('Unable to send invitation e-mail.'), 'error')
+                    has_error = True
         if has_error:
             return redirect(url_for('users.invite'))
         if len(email_addresses) > 1:
@@ -507,6 +574,11 @@ def invite():
 @roles_required('admin', permission='create_user')
 def user_add():
     setup_translation()
+    if managed_installation() and request.method == 'POST':
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
+        if not current_user.has_role_or_permission('admin', permissions=['create_user']):
+            abort(403)
     is_admin = bool(current_user.has_roles('admin'))
     user_role = db.session.execute(select(Role).filter_by(name='user')).scalar_one()
     add_form = UserAddForm(request.form, role_id=[str(user_role.id)])
@@ -583,6 +655,12 @@ def custom_register():
     # Initialize form
     login_form = user_manager.login_form()                      # for login_or_register.html
     register_form = user_manager.register_form(request.form)    # for register.html
+
+    managed_write = managed_installation() and request.method == 'POST'
+    if managed_write:
+        # Invitation/role/account reads must all follow the same SQL lock.
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
 
     # invite token used to determine validity of registeree
     invite_token = request.values.get("token")
@@ -726,7 +804,13 @@ def custom_register():
                 require_email_confirmation = False
                 db_adapter.update_object(user, confirmed_at=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None))
 
+        if managed_write:
+            effects = []
+            assign_registration_role(user, user_invite)
+            login_or_register(None, user, 'register', effects=effects)
         db_adapter.commit()
+        if managed_write:
+            run_effects(effects)
 
         # Send 'registered' email and delete new User object if send fails
         if user_manager.send_registered_email:
@@ -734,15 +818,21 @@ def custom_register():
                 # Send 'registered' email
                 docassemble_flask_user.views._send_registered_email(user, user_email, require_email_confirmation)
             except:
-                # delete new User object if send fails
-                db_adapter.delete_object(user)
-                db_adapter.commit()
+                # Fail closed after uncertain mail delivery: revoke the account
+                # under a fresh lock; never treat external mail as SQL-atomic.
+                if managed_write:
+                    delete_managed_account(user.id, None, False, get_server_redis(), get_server_redis_user())
+                else:
+                    db_adapter.delete_object(user)
+                    db_adapter.commit()
                 raise
 
         # Send user_registered signal
+        registration_extra = {'authority_committed': True, 'migration_committed': True} if managed_write else {}
         docassemble_flask_user.signals.user_registered.send(current_app._get_current_object(),
                                                             user=user,
-                                                            user_invite=user_invite)
+                                                            user_invite=user_invite,
+                                                            **registration_extra)
 
         # Redirect if USER_ENABLE_CONFIRM_EMAIL is set
         if user_manager.enable_confirm_email and require_email_confirmation:
@@ -1399,6 +1489,10 @@ def mfa_login():
 
 @users_bp.route('/user/manage', methods=['POST', 'GET'])
 def manage_account():
+    managed_write = managed_installation() and request.method == 'POST'
+    if managed_write:
+        lock_authority(db.session.connection(), dbtableprefix)
+        db.session.expire_all()
     if (current_user.is_authenticated and current_user.has_roles(['admin'])) or not daconfig.get('user can delete account', True):
         abort(403)
     if current_user.is_anonymous and not daconfig.get('allow anonymous access', True):
@@ -1415,7 +1509,13 @@ def manage_account():
     delete_shared = daconfig.get('delete account deletes shared', False)
     form = ManageAccountForm(request.form)
     if request.method == 'POST' and form.validate():
-        if current_user.is_authenticated:
+        if managed_write:
+            delete_managed_account(current_user.id if current_user.is_authenticated else None,
+                                   None if current_user.is_authenticated else temp_user_id,
+                                   delete_shared, r, r_user)
+            if current_user.is_authenticated:
+                logout_user()
+        elif current_user.is_authenticated:
             user_interviews(user_id=current_user.id, secret=secret, exclude_invalid=False, action='delete_all', delete_shared=delete_shared)
             the_user_id = current_user.id
             logout_user()

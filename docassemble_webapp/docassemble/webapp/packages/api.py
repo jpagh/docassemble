@@ -1,5 +1,6 @@
 import json
 import re
+from docassemble.base.managed import managed_installation
 from flask import request, jsonify, current_app
 from flask_cors import cross_origin
 from sqlalchemy import select
@@ -37,6 +38,9 @@ from .models import Package
 @csrf.exempt
 @cross_origin(origins='*', methods=['GET', 'POST', 'DELETE', 'HEAD'], automatic_options=True)
 def api_package():
+    if managed_installation():
+        from .managed import api_request
+        return api_request(package=True)
     if request.method == 'GET':
         if not api_verify(roles=['admin', 'developer'], permissions=['manage_packages', 'read_packages']):
             return jsonify_with_status("Access denied.", 403)
@@ -215,6 +219,9 @@ def api_package():
 @csrf.exempt
 @cross_origin(origins='*', methods=['GET', 'HEAD'], automatic_options=True)
 def api_package_update_status():
+    if managed_installation():
+        from .managed import api_request
+        return api_request()
     if not current_app.config['ALLOW_UPDATES']:
         return ('File not found', 404)
     if not api_verify(roles=['admin', 'developer'], permissions=['manage_packages']):
@@ -247,3 +254,10 @@ def api_package_update_status():
         r.expire(the_key, 30)
         return jsonify(status='completed', ok=False, error_message=str(the_result))
     return jsonify(status='working')
+
+
+@packages_bp.route('/api/package_preview', methods=['GET', 'POST'])
+@csrf.exempt
+def api_package_preview():
+    from .managed import api_request
+    return api_request()

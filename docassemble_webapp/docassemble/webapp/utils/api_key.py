@@ -2,8 +2,10 @@ import json
 import hashlib
 import codecs
 from docassemble.webapp.daredis import r
+from docassemble.webapp.utils.managed_api_keys import serialized_api_key_writer
 
 
+@serialized_api_key_writer
 def add_specific_api_key(name, api_key, user_id, secret_key):
     info = {'name': name, 'method': 'none', 'constraints': []}
     if not (isinstance(api_key, str) and len(api_key) == 32):

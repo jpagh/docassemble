@@ -8,6 +8,7 @@ import filecmp
 import zipfile
 import subprocess
 import re
+from docassemble.base.managed import managed_installation
 import os
 import uuid
 import tarfile
@@ -4378,6 +4379,8 @@ def download_zip_package():
 @login_required
 @roles_required(['admin', 'developer'])
 def create_playground_package():
+    if managed_installation():
+        return ('Managed Playground installs use the separate disposable overlay surface.', 409)
     setup_translation()
     if not current_app.config['ENABLE_PLAYGROUND']:
         return ('File not found', 404)

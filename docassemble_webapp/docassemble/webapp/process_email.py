@@ -1,9 +1,15 @@
 # ruff: noqa: E402
 # pylint: disable=wrong-import-position
+from docassemble.base.managed import reject_legacy_operation
+
+if __name__ == '__main__':
+    reject_legacy_operation('direct incoming-mail CLI')
+
 import datetime
 import email
 import json
 import mimetypes
+import os
 import re
 import sys
 from email.utils import parseaddr, parsedate, getaddresses
@@ -98,6 +104,10 @@ def main():
 
         email_record = Email(short=short_code, to_addr=json.dumps(to_recipients), cc_addr=json.dumps(cc_recipients), from_addr=json.dumps(addr_from), reply_to_addr=json.dumps(addr_reply_to), return_path_addr=json.dumps(addr_return_path), subject=subject, datetime_message=msg_date, datetime_received=msg_current_time)
         session.add(email_record)
+        if os.environ.get('DA_UV_MANAGED') == 'true':
+            # The managed protocol proof requires headers to reference the
+            # actual persisted message, not an as-yet unassigned primary key.
+            session.flush()
         save_attachment(session, record.uid, record.filename, 'headers.json', email_record.id, 0, 'application/json', 'json', json.dumps(headers))
 
         counter = 1
@@ -133,7 +143,15 @@ def main():
             if len(role_list) == 0:
                 role_list = ['user']
             user_info = {'email': user.email, 'roles': role_list, 'the_user_id': user.id, 'theid': user.id, 'firstname': user.first_name, 'lastname': user.last_name, 'nickname': user.nickname, 'country': user.country, 'subdivisionfirst': user.subdivisionfirst, 'subdivisionsecond': user.subdivisionsecond, 'subdivisionthird': user.subdivisionthird, 'organization': user.organization}
-        celery_app.signature('tasks.background_action', args=[record.filename, user_info, record.uid, None, None, None, {'action': 'incoming_email', 'arguments': {'id': email_record.id}}], kwargs={"extra": None}).delay()
+        if os.environ.get('DA_UV_MANAGED') == 'true':
+            user_info.update(session_uid=record.uid, device_id='mail')
+        incoming = celery_app.signature('tasks.background_action', args=[record.filename, user_info, record.uid, None, None, None, {'action': 'incoming_email', 'arguments': {'id': email_record.id}}], kwargs={"extra": None})
+        if os.environ.get('DA_UV_MANAGED') != 'true':
+            incoming.delay()
+    if os.environ.get('DA_UV_MANAGED') == 'true':
+        # A real worker can consume immediately. Publish only after the message
+        # and its attachments commit, never while their transaction is open.
+        incoming.delay()
 
 
 def save_attachment(session, uid, yaml_filename, filename, email_id, index, content_type, extension, content):
@@ -141,7 +159,10 @@ def save_attachment(session, uid, yaml_filename, filename, email_id, index, cont
     attachment_record = EmailAttachment(email_id=email_id, index=index, content_type=content_type, extension=extension, upload=att_file_number)
     session.add(attachment_record)
     saved_file_attachment = SavedFile(att_file_number, extension=extension, fix=True, should_not_exist=True)
-    saved_file_attachment.write_content(content)
+    if os.environ.get('DA_UV_MANAGED') == 'true':
+        saved_file_attachment.write_content(content, binary=isinstance(content, bytes))
+    else:
+        saved_file_attachment.write_content(content)
     saved_file_attachment.finalize()
 
 
@@ -149,4 +170,5 @@ def safe_filename(filename):
     filename = re.sub(r'[^A-Za-z0-9\_\-\. ]+', r'_', filename)
     return filename.strip('_')
 
-main()
+if __name__ == '__main__':
+    main()

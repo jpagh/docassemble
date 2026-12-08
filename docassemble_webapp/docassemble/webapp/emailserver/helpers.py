@@ -1,3 +1,4 @@
+from functools import partial
 import json
 from flask import session
 from flask_login import current_user
@@ -194,10 +195,16 @@ def manage_email_server_objects(mode, kwargs):
                 for attachment in db.session.execute(select(EmailAttachment).filter_by(email_id=email.id)).scalars():
                     files_to_delete.append(attachment.upload)
         for file_number in files_to_delete:
-            the_file = SavedFile(file_number)
-            the_file.delete()
+            if kwargs.get("transaction_owned", False):
+                kwargs["effects"].append(partial(lambda number: SavedFile(number).delete(), file_number))
+            else:
+                the_file = SavedFile(file_number)
+                the_file.delete()
         db.session.execute(delete(Shortener).where(Shortener.temp_user_id == temp_user_id))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     if mode == 1:
         user_id = kwargs['user_id']
         files_to_delete = []
@@ -206,20 +213,32 @@ def manage_email_server_objects(mode, kwargs):
                 for attachment in db.session.execute(select(EmailAttachment).filter_by(email_id=email.id)).scalars():
                     files_to_delete.append(attachment.upload)
         for file_number in files_to_delete:
-            the_file = SavedFile(file_number)
-            the_file.delete()
+            if kwargs.get("transaction_owned", False):
+                kwargs["effects"].append(partial(lambda number: SavedFile(number).delete(), file_number))
+            else:
+                the_file = SavedFile(file_number)
+                the_file.delete()
         db.session.execute(delete(Shortener).where(Shortener.user_id == user_id))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()
     if mode == 2:
         user_code = kwargs['user_code']
-        filename = kwargs['user_code']
+        filename = kwargs['filename'] if kwargs.get('transaction_owned', False) else kwargs['user_code']
         files_to_delete = []
         for short_code_item in db.session.execute(select(Shortener).filter_by(uid=user_code, filename=filename)).scalars():
             for email in db.session.execute(select(Email).filter_by(short=short_code_item.short)).scalars():
                 for attachment in db.session.execute(select(EmailAttachment).filter_by(email_id=email.id)).scalars():
                     files_to_delete.append(attachment.upload)
         for file_number in files_to_delete:
-            the_file = SavedFile(file_number)
-            the_file.delete()
+            if kwargs.get("transaction_owned", False):
+                kwargs["effects"].append(partial(lambda number: SavedFile(number).delete(), file_number))
+            else:
+                the_file = SavedFile(file_number)
+                the_file.delete()
         db.session.execute(delete(Shortener).filter_by(uid=user_code, filename=filename))
-        db.session.commit()
+        if kwargs.get("transaction_owned", False):
+            db.session.flush()
+        else:
+            db.session.commit()

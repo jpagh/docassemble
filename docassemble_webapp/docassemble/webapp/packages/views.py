@@ -1,4 +1,5 @@
 import re
+from docassemble.base.managed import managed_installation, PACKAGE_OPERATIONS_UNSUPPORTED
 import sys
 import shutil
 import humanize
@@ -57,6 +58,21 @@ from .models import Package
 @login_required
 @roles_required(['admin', 'developer'])
 def update_package():
+    if managed_installation():
+        if request.method == 'POST' and ('zipfile' in request.files or request.form.get('giturl')):
+            try:
+                form = UpdatePackageForm(request.form)
+                form.gitbranch.choices = [('', 'Not applicable')]
+                branch = request.form.get('gitbranch')
+                if branch:
+                    form.gitbranch.choices.append((branch, branch))
+                if not form.validate_on_submit():
+                    return jsonify(error='Managed upload form rejected.', code='rejected'), 409
+                from .managed import preview_request
+                return preview_request(package=True, upload_field='zipfile')
+            except Exception:
+                return jsonify(error='Managed request rejected.', code='rejected'), 409
+        return (PACKAGE_OPERATIONS_UNSUPPORTED, 409)
     setup_translation()
     if not current_app.config['ALLOW_UPDATES']:
         return ('File not found', 404)
@@ -308,3 +324,16 @@ def update_package_ajax():
         logmessage("update_package_ajax: failed return value is " + str(the_result))
         return jsonify(success=True, status='failed', error_message=str(the_result))
     return jsonify(success=True, status='waiting')
+
+
+@packages_bp.route('/package_preview', methods=['GET', 'POST'])
+@login_required
+def package_preview():
+    from .managed import preview_request
+    if request.method == 'GET' and not any(request.args.get(key) for key in ('request_id', 'candidate_id', 'revision_id', 'attempt_id')):
+        if not managed_installation():
+            return ('File not found', 404)
+        from docassemble.base.managed_qualification import ENVIRONMENT
+        import os
+        return render_template('packages/preview.html', image_bridge=bool(os.environ.get(ENVIRONMENT)))
+    return preview_request()

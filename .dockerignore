@@ -65,3 +65,10 @@ en
 auto/
 .mypy_cache/*
 .vscode
+**/.venv
+**/.pytest_cache
+**/__pycache__
+.scratch
+uv-experiment/evidence
+uv-experiment/*/evidence
+.pi

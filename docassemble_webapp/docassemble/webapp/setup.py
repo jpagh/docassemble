@@ -1,9 +1,12 @@
 import re
 import importlib
 from datetime import timedelta
+from docassemble.base.managed import managed_installation
 from docassemble.webapp.config import daconfig, DEFAULT_SECRET_KEY, da_version
 from docassemble.webapp.database import alchemy_connection_string
 from .twilio.helpers import twilio_config
+
+from docassemble.webapp.recovery import RECOVERY_MODE
 
 def init_app(app):
     app.config['DA_VERSION'] = da_version
@@ -63,7 +66,7 @@ def init_app(app):
     app.config['USER_ENABLE_FORGOT_PASSWORD'] = bool(daconfig.get('allow forgot password', True))
     fi_version = daconfig.get('favicon version', None)
 
-    if fi_version is None and 'favicon' in daconfig and isinstance(daconfig['favicon'], str):
+    if fi_version is None and not RECOVERY_MODE and 'favicon' in daconfig and isinstance(daconfig['favicon'], str):
         m = re.search(r'([^:]+):', daconfig['favicon'])
         if m:
             try:
@@ -124,6 +127,8 @@ def init_app(app):
     app.config['ENABLE_TRANSLATION'] = daconfig.get('enable translation', True)
     app.config['INVERSE_NAVBAR'] = bool(daconfig.get('inverse navbar', True))
     app.config['AUTO_COLOR_SCHEME'] = bool(daconfig.get('auto color scheme', True))
+    from docassemble.webapp.packages.playground_overlay import enabled
+    app.config['PLAYGROUND_OVERLAY_ENABLED'] = bool(managed_installation() and not RECOVERY_MODE and enabled())
     app.config['ENABLE_PLAYGROUND'] = daconfig.get('enable playground', True)
     app.config['DEVELOPER_CAN_INSTALL'] = daconfig.get('developer can install', True)
     app.config['ENABLE_SHARING_PLAYGROUNDS'] = daconfig.get('enable sharing playgrounds', False)
@@ -131,6 +136,33 @@ def init_app(app):
     app.config['ALLOW_UPDATES'] = daconfig.get('allow updates', True)
     app.config['ALLOW_CONFIGURATION_EDITING'] = daconfig.get('allow configuration editing', True)
     app.config['ALLOW_RESTARTING'] = bool(app.config['ENABLE_PLAYGROUND'] or app.config['ALLOW_UPDATES'] or app.config['ALLOW_CONFIGURATION_EDITING'])
+    if managed_installation():
+        # Frozen-boot slice: legacy package/Playground installers and restart
+        # fan-out are unsupported until their managed lifecycle slices land.
+        app.config['ALLOW_UPDATES'] = False
+        app.config['ENABLE_PLAYGROUND'] = False
+        app.config['ALLOW_RESTARTING'] = False
+    if RECOVERY_MODE:
+        # Restricted recovery must not import user modules (including favicon
+        # modules), run interviews, accept package mutations, or trigger the
+        # legacy restart fan-out.  Configuration editing and log viewing stay
+        # available to administrators.
+        app.config['ALLOW_RESTARTING'] = False
+        app.config['ALLOW_UPDATES'] = False
+        app.config['ENABLE_API'] = False
+        app.config['ENABLE_PLAYGROUND'] = False
+        app.config['ENABLE_MONITOR'] = False
+        app.config['ENABLE_TRAINING'] = False
+        app.config['ENABLE_SMS_INTERFACE'] = False
+        app.config['ENABLE_TTS'] = False
+        app.config['ENABLE_FAX'] = False
+        app.config['ENABLE_EMAIL_SERVER'] = False
+        app.config['ENABLE_JSON_STORAGE'] = False
+        app.config['SHOW_MY_INTERVIEWS'] = False
+        app.config['SHOW_DISPATCH'] = False
+        app.config['USER_AFTER_LOGIN_ENDPOINT'] = 'recovery.page'
+        app.config['USER_AFTER_REGISTER_ENDPOINT'] = 'recovery.page'
+        app.config['USER_AFTER_CHANGE_PASSWORD_ENDPOINT'] = 'recovery.page'
     app.config['USER_PROFILE_FIELDS'] = daconfig.get('user profile fields', [])
     app.config['GRID_CLASSES_USER'] = daconfig['grid classes']['user']
     app.config['GRID_CLASSES_WIDE'] = daconfig['grid classes']['admin wide']

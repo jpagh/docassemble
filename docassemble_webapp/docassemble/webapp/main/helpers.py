@@ -1,6 +1,7 @@
 import os
 import time
 import subprocess
+from docassemble.base.managed import reject_legacy_operation
 from flask_login import current_user
 from sqlalchemy import select, delete as sqldelete
 from docassemble.base.functions import package_data_filename
@@ -241,6 +242,7 @@ def test_favicon_file(filename, alt=None):
 
 
 def trigger_update(except_for=None):
+    reject_legacy_operation('legacy update dispatch')
     logmessage("trigger_update: except_for is " + str(except_for) + " and hostname is " + hostname)
     if USING_SUPERVISOR:
         to_delete = set()
@@ -264,6 +266,7 @@ def trigger_update(except_for=None):
 
 
 def restart_on(host):
+    reject_legacy_operation('legacy remote restart')
     if not USING_SUPERVISOR:
         return True
     logmessage("restart_on: " + str(host.hostname))
@@ -282,6 +285,7 @@ def restart_on(host):
 
 
 def restart_all():
+    reject_legacy_operation('legacy restart fan-out')
     logmessage("restarting all")
     for interview_path in [x.decode() for x in r.keys('da:interviewsource:*')]:
         r.delete(interview_path)
@@ -291,6 +295,7 @@ def restart_all():
 
 
 def restart_this():
+    reject_legacy_operation('legacy local restart')
     logmessage("restart_this: hostname is " + str(hostname))
     if SINGLE_SERVER and USING_SUPERVISOR:
         args = SUPERVISORCTL + ['-s', 'http://localhost:9001', 'start', 'reset']
@@ -321,6 +326,7 @@ def restart_this():
 
 
 def restart_others():
+    reject_legacy_operation('legacy multi-host restart')
     logmessage("restart_others: starting")
     if USING_SUPERVISOR:
         cron_key = 'da:cron_restart'

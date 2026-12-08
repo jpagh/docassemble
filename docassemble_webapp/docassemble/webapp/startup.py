@@ -10,7 +10,6 @@ from docassemble.webapp.config import (
 from docassemble.base.interview_cache import get_interview
 from docassemble.base.language.control import set_language, set_locale, update_locale
 from docassemble.webapp.develop.helpers import (
-    copy_playground_modules,
     write_pypirc,
     make_necessary_dirs,
     compute_base_words,
@@ -19,6 +18,7 @@ from docassemble.webapp.interview.config import page_parts
 from docassemble.webapp.mail.helpers import compute_mail_config
 from docassemble.webapp.main.helpers import set_admin_interviews, test_favicon_file
 from docassemble.webapp.packages.helpers import import_necessary
+from docassemble.webapp.recovery import RECOVERY_MODE
 from docassemble.webapp.testing import TestContext  # noqa: F401 # pylint: disable=unused-import
 from docassemble.webapp.utils.helpers import (
     fix_words,
@@ -45,6 +45,19 @@ def initialize(app):
             populate_dicts()
             compute_base_words()
             compute_mail_config(app)
+            if RECOVERY_MODE:
+                # Do not resolve configured package assets or run application
+                # startup work. Even a CSS/social image reference can import a
+                # broken user package while locating its resources.
+                for key in ('USE_FAVICON', 'USE_APPLE_TOUCH_ICON', 'USE_FAVICON_MD',
+                            'USE_FAVICON_SM', 'USE_SITE_WEBMANIFEST', 'USE_SAFARI_PINNED_TAB'):
+                    app.config[key] = False
+                app.config['BOOTSTRAP_THEME'] = None
+                app.config['GLOBAL_CSS'] = ''
+                app.config['GLOBAL_JS'] = ''
+                app.config['PARTS'] = page_parts
+                app.config['ADMIN_INTERVIEWS'] = []
+                return
             if app.config['ENABLE_FAX']:
                 from docassemble.webapp.fax.helpers import populate_fax_config
                 populate_fax_config()
@@ -105,8 +118,9 @@ def initialize(app):
                     try:
                         get_interview(yaml_filename)
                     except:
-                        pass
+                        logmessage('Optional preload unavailable: ' + str(yaml_filename) + '; scratch packages are not startup dependencies')
             if app.config['ENABLE_PLAYGROUND']:
+                from docassemble.webapp.develop.helpers import copy_playground_modules
                 try:
                     copy_playground_modules()
                 except BaseException as err:

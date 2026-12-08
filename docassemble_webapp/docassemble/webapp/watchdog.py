@@ -1,3 +1,8 @@
+from docassemble.base.managed import reject_legacy_operation
+
+if __name__ == '__main__':
+    reject_legacy_operation('direct watchdog CLI')
+
 import sys
 import time
 import psutil

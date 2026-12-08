@@ -1,3 +1,8 @@
+from docassemble.base.managed import reject_legacy_operation
+
+if __name__ == '__main__':
+    reject_legacy_operation('direct Pattern server CLI')
+
 import asyncio
 import struct
 import traceback
@@ -77,4 +82,5 @@ async def main():
     async with server:
         await server.serve_forever()
 
-asyncio.run(main())
+if __name__ == '__main__':
+    asyncio.run(main())

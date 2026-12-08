@@ -1,5 +1,10 @@
 # ruff: noqa: E402
 # pylint: disable=wrong-import-position, c-extension-no-member
+from docassemble.base.managed import reject_legacy_operation
+
+if __name__ == '__main__':
+    reject_legacy_operation('direct websocket CLI')
+
 from contextlib import contextmanager
 import datetime
 import json
@@ -1067,7 +1072,7 @@ def terminate_observer_connection():
     socketio.emit('terminate', {}, namespace='/observer', room=request.sid)
     # disconnect()
 
-if __name__ == '__main__':
+def main():
     if daconfig.get('expose websockets', False):
         try:
             if 'websockets ip' in daconfig and daconfig['websockets ip']:
@@ -1097,3 +1102,7 @@ if __name__ == '__main__':
             socketio.run(app, port=daconfig['websockets port'])
         else:
             socketio.run(app)
+
+
+if __name__ == '__main__':
+    main()

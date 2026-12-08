@@ -1,4 +1,9 @@
 # pylint: disable=wrong-import-position
+from docassemble.base.managed import reject_legacy_operation
+
+if __name__ == '__main__':
+    reject_legacy_operation('direct session-cleanup CLI')
+
 from datetime import timedelta
 from simplekv.memory.redisstore import RedisStore
 from docassemblekvsession import KVSessionExtension

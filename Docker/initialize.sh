@@ -1,5 +1,8 @@
 #! /bin/bash
 
+# Route/refuse managed startup before activating the mutable application runtime.
+source "$(dirname "${BASH_SOURCE[0]}")/managed-startup.sh"
+
 export HOME=/root
 export DA_ROOT="${DA_ROOT:-/usr/share/docassemble}"
 export DA_DEFAULT_LOCAL="local3.14"
@@ -1403,9 +1406,9 @@ if [ "${DAWEBSERVER:-nginx}" = "nginx" ]; then
                     echo "initialize: Running Let's Encrypt" >&2
                     export USE_PYTHON_3=1
                     if [ -f /etc/letsencrypt/da_using_lets_encrypt ]; then
-                        certbot renew --nginx --cert-name "${DAHOSTNAME}"
+                        "${DA_ROOT}/webapp/run-certbot.sh" renew --nginx --cert-name "${DAHOSTNAME}"
                     else
-                        certbot --nginx --quiet --email "${LETSENCRYPTEMAIL}" --agree-tos --no-redirect -d "${DAHOSTNAME}" && touch /etc/letsencrypt/da_using_lets_encrypt
+                        "${DA_ROOT}/webapp/run-certbot.sh" --nginx --quiet --email "${LETSENCRYPTEMAIL}" --agree-tos --no-redirect -d "${DAHOSTNAME}" && touch /etc/letsencrypt/da_using_lets_encrypt
                     fi
                     nginx -s stop &> /dev/null
                     touch /etc/letsencrypt/da_using_lets_encrypt
@@ -1577,9 +1580,9 @@ if [ "${DAWEBSERVER:-nginx}" = "apache" ]; then
                     echo "initialize: Running Let's Encrypt" >&2
                     export USE_PYTHON_3=1
                     if [ -f /etc/letsencrypt/da_using_lets_encrypt ]; then
-                        certbot renew --apache --cert-name "${DAHOSTNAME}"
+                        "${DA_ROOT}/webapp/run-certbot.sh" renew --apache --cert-name "${DAHOSTNAME}"
                     else
-                        certbot --apache --quiet --email "${LETSENCRYPTEMAIL}" --agree-tos --redirect -d "${DAHOSTNAME}" && touch /etc/letsencrypt/da_using_lets_encrypt
+                        "${DA_ROOT}/webapp/run-certbot.sh" --apache --quiet --email "${LETSENCRYPTEMAIL}" --agree-tos --redirect -d "${DAHOSTNAME}" && touch /etc/letsencrypt/da_using_lets_encrypt
                     fi
                     /etc/init.d/apache2 stop
                     touch /etc/letsencrypt/da_using_lets_encrypt

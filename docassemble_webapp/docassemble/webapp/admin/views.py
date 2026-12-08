@@ -21,6 +21,8 @@ from flask import (
 from flask_login import current_user
 from docassemble_flask_user import login_required, roles_required
 from docassemble.base.error import DAError, DAException
+from docassemble.base.managed import managed_installation
+from docassemble.webapp.packages.managed import save_managed_configuration
 from docassemble.base.functions import package_template_filename
 from docassemble.base.generate_key import random_string
 from docassemble.base.language.control import set_language
@@ -38,6 +40,7 @@ from docassemble.webapp.config import (
 )
 from docassemble.webapp.daredis import r
 from docassemble.webapp.interview.helpers import user_interviews, valid_date_key
+from docassemble.webapp.recovery import RECOVERY_MODE
 from docassemble.webapp.translations import setup_translation
 from docassemble.webapp.users.helpers import needs_to_change_password
 from docassemble.webapp.utils.helpers import (
@@ -74,7 +77,7 @@ def config_page():
     if request.method == 'POST':
         if form.submit.data and form.config_content.data:
             try:
-                standardyaml.load(form.config_content.data, Loader=standardyaml.FullLoader)
+                saved_configuration = standardyaml.load(form.config_content.data, Loader=standardyaml.FullLoader)
                 yml = ruamel.yaml.YAML()
                 yml.allow_duplicate_keys = False
                 yml.load(form.config_content.data)
@@ -85,12 +88,33 @@ def config_page():
                 flash(str(err_mess), 'error')
                 logmessage('config_page: ' + str(err_mess))
             if ok:
-                if cloud is not None:
-                    key = cloud.get_key('config.yml')
-                    key.set_contents_from_string(form.config_content.data)
-                with open(daconfig['config file'], 'w', encoding='utf-8') as fp:
-                    fp.write(form.config_content.data)
-                    flash(word('The configuration file was saved.'), 'success')
+                managed_save = managed_installation()
+                if managed_save:
+                    try:
+                        save_managed_configuration(str(current_user.id), form.config_content.data,
+                                                   saved_configuration, daconfig['config file'], cloud)
+                    except Exception:
+                        # A committed unresolved marker survives any write or
+                        # observation failure. Never restart or claim success.
+                        message = word('Managed configuration save or dependency observation failed. Dependency approval remains fenced if the save began. Correct the inputs and retry the save before importing configuration.')
+                        flash(message, 'error')
+                        logmessage('config_page: managed configuration save failed')
+                        return make_response(message, 503)
+                else:
+                    if cloud is not None:
+                        key = cloud.get_key('config.yml')
+                        key.set_contents_from_string(form.config_content.data)
+                    with open(daconfig['config file'], 'w', encoding='utf-8') as fp:
+                        fp.write(form.config_content.data)
+                flash(word('The configuration file was saved.'), 'success')
+                if RECOVERY_MODE:
+                    # The lifecycle executor owns validation and service restart in
+                    # restricted recovery; never invoke the legacy restart fan-out.
+                    flash(word('Configuration saved without restarting services. Use the recovery repair action to validate it and restart restricted administration.'), 'info')
+                    return redirect(url_for('recovery.page'))
+                if managed_save:
+                    flash(word('Configuration saved without restarting services. Dependency changes require explicit managed import and approval.'), 'info')
+                    return redirect(url_for('admin.config_page'))
                 # session['restart'] = 1
                 pipe = r.pipeline()
                 pipe.set('da:skip_create_tables', 1)
@@ -99,10 +123,10 @@ def config_page():
                 return redirect(url_for('main.restart_page'))
         elif form.cancel.data:
             flash(word('Configuration not updated.'), 'info')
-            return redirect(url_for('admin.interview_list'))
+            return redirect(url_for('recovery.page' if RECOVERY_MODE else 'admin.interview_list'))
         else:
             flash(word('Configuration not updated.  There was an error.'), 'error')
-            return redirect(url_for('admin.interview_list'))
+            return redirect(url_for('recovery.page' if RECOVERY_MODE else 'admin.interview_list'))
     if ok:
         with open(daconfig['config file'], 'r', encoding='utf-8') as fp:
             content = fp.read()
@@ -130,6 +154,8 @@ def config_page():
 
 @admin_bp.route('/list', methods=['GET'])
 def interview_start():
+    if RECOVERY_MODE:
+        return ('File not found', 404)
     if current_user.is_anonymous and not daconfig.get('allow anonymous access', True):
         return redirect(url_for('user.login', next=url_for('admin.interview_start', **request.args)))
     if not current_user.is_anonymous and not current_user.is_authenticated:
@@ -182,6 +208,8 @@ def interview_start():
 @admin_bp.route('/interviews', methods=['GET', 'POST'])
 @login_required
 def interview_list():
+    if RECOVERY_MODE:
+        return ('File not found', 404)
     setup_translation()
     form = InterviewsListForm(request.form)
     is_json = bool(('json' in request.form and as_int(request.form['json'])) or ('json' in request.args and as_int(request.args['json'])))
